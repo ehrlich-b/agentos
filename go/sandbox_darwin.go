@@ -246,10 +246,12 @@ func sandboxProfile(executable string, inputs []string, out, temp, modelPort, no
 }
 
 type sandboxNetwork struct {
-	Host  string
-	Port  string
-	IPs   []string
-	Roots []byte
+	Host     string
+	Port     string
+	IPs      []string
+	Roots    []byte
+	AuthIPs  []string
+	PlanHome string
 }
 
 func sandboxRun(ctx context.Context, o runOptions, args []string) error {
@@ -295,7 +297,32 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(sandboxNetwork{plan.modelHost, plan.modelPort, plan.modelIPs, roots})
+	cfg := sandboxNetwork{Host: plan.modelHost, Port: plan.modelPort, IPs: plan.modelIPs, Roots: roots}
+	if o.provider == "openai-plan" {
+		if o.baseURL != planResource {
+			return fmt.Errorf("sandboxed openai-plan requires the official API endpoint")
+		}
+		home, e := os.UserHomeDir()
+		if e != nil {
+			return e
+		}
+		home, e = canonicalExisting(home)
+		if e != nil {
+			return e
+		}
+		cfg.PlanHome = home
+		authIPs, e := net.DefaultResolver.LookupIP(ctx, "ip4", "auth.openai.com")
+		if e != nil {
+			return fmt.Errorf("resolve sandbox auth host: %w", e)
+		}
+		for _, ip := range authIPs {
+			cfg.AuthIPs = append(cfg.AuthIPs, ip.String())
+		}
+		if len(cfg.AuthIPs) == 0 {
+			return fmt.Errorf("sandbox: auth host has no IPv4 address")
+		}
+	}
+	data, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
@@ -309,6 +336,12 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 	profile, err := sandboxProfile(plan.executable, plan.inputs, plan.out, temp, plan.modelPort, plan.nodePort)
 	if err != nil {
 		return err
+	}
+	if o.provider == "openai-plan" {
+		profile, err = planSandboxProfile(profile, cfg.PlanHome, plan.out)
+		if err != nil {
+			return err
+		}
 	}
 	if path := os.Getenv("AGENTOS_SANDBOX_DEBUG_PROFILE"); path != "" {
 		if err := os.WriteFile(path, []byte(profile), 0600); err != nil {
@@ -339,6 +372,9 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{rd}
 	cmd.Env = []string{"TMPDIR=" + temp, "AGENTOS_SANDBOX_NETWORK_FD=3"}
+	if cfg.PlanHome != "" {
+		cmd.Env = append(cmd.Env, "HOME="+cfg.PlanHome)
+	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("sandboxed run: %w", err)
 	}
@@ -385,11 +421,17 @@ func configureSandboxClients(o *runOptions, cfg sandboxNetwork) error {
 	tr.ForceAttemptHTTP2 = true
 	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
-		if err != nil || !strings.EqualFold(host, cfg.Host) || port != cfg.Port {
+		ips := cfg.IPs
+		allowed := strings.EqualFold(host, cfg.Host) && port == cfg.Port
+		if cfg.PlanHome != "" && strings.EqualFold(host, "auth.openai.com") && port == "443" {
+			allowed = true
+			ips = cfg.AuthIPs
+		}
+		if err != nil || !allowed {
 			return nil, fmt.Errorf("sandbox: model endpoint denied")
 		}
 		var last error
-		for _, ip := range cfg.IPs {
+		for _, ip := range ips {
 			var d net.Dialer
 			d.Timeout = 30 * time.Second
 			c, e := d.DialContext(ctx, "tcp4", net.JoinHostPort(ip, port))
@@ -423,4 +465,33 @@ func configureSandboxClients(o *runOptions, cfg sandboxNetwork) error {
 	nodeTr.Proxy = nil
 	o.nodeHTTP = &http.Client{Transport: nodeTr, CheckRedirect: noRedirect}
 	return nil
+}
+
+// planSandboxProfile extends the unchanged general profile with literal credential paths.
+func planSandboxProfile(profile, home, out string) (string, error) {
+	dir, err := canonicalExisting(filepath.Join(home, ".config", "agentos"))
+	if err != nil {
+		return "", fmt.Errorf("sandbox credential directory: %w", err)
+	}
+	out, err = canonicalExisting(out)
+	if err != nil {
+		return "", fmt.Errorf("sandbox output: %w", err)
+	}
+	rel, err := filepath.Rel(out, dir)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("sandbox output directory contains plan credentials")
+	}
+	var b strings.Builder
+	b.WriteString(profile)
+	for d := dir; ; d = filepath.Dir(d) {
+		b.WriteString("(allow file-read-metadata (literal " + sbQuote(d) + "))\n")
+		if d == "/" {
+			break
+		}
+	}
+	for _, name := range []string{"openai-plan.json", "openai-plan.json.lock", "openai-plan.json.tmp"} {
+		b.WriteString("(allow file-read* file-write* (literal " + sbQuote(filepath.Join(dir, name)) + "))\n")
+	}
+	b.WriteString("(allow file-read* (literal " + sbQuote(filepath.Join(dir, "openai-host-id")) + "))\n")
+	return b.String(), nil
 }

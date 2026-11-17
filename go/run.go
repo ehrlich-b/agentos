@@ -126,6 +126,7 @@ type runState struct {
 	mu              sync.Mutex
 	journal         *os.File
 	journalErr      error
+	planFatal       error
 	spent, reserved float64
 	budgetChanged   chan struct{}
 	accepted        map[string]bool
@@ -241,7 +242,11 @@ func (r *runState) log(v any) error {
 	}
 	entry["ts"] = timestamp()
 	entry["run"] = r.runID
-	b, err := json.Marshal(redactValue(redactValue(entry, r.secret), r.nodeSecret))
+	value := redactValue(redactValue(entry, r.secret), r.nodeSecret)
+	if r.client != nil && r.client.plan != nil {
+		value = r.client.plan.auth.redact(value)
+	}
+	b, err := json.Marshal(value)
 	if err == nil {
 		b = append(b, '\n')
 		var n int
@@ -280,7 +285,7 @@ func (r *runState) observeHTTP(ctx context.Context, lane int, task string, attem
 func (r *runState) reserve(amount float64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.opts.boxRate > 0 {
+	if r.opts.boxRate > 0 && r.opts.provider != "openai-plan" {
 		return time.Since(r.started).Seconds()*r.opts.boxRate/3600 < r.opts.budget
 	}
 	if r.spent+r.reserved+amount > r.opts.budget {
@@ -300,7 +305,7 @@ func (r *runState) reserveGenerate(ctx context.Context, amount float64) bool {
 			r.mu.Unlock()
 			return false
 		}
-		if r.opts.boxRate > 0 {
+		if r.opts.boxRate > 0 && r.opts.provider != "openai-plan" {
 			ok := time.Since(r.started).Seconds()*r.opts.boxRate/3600 < r.opts.budget
 			r.mu.Unlock()
 			return ok
@@ -329,7 +334,7 @@ func (r *runState) reserveGenerate(ctx context.Context, amount float64) bool {
 func (r *runState) settle(amount float64, u Usage, cost float64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.opts.boxRate == 0 {
+	if r.opts.boxRate == 0 || r.opts.provider == "openai-plan" {
 		r.reserved -= amount
 		r.spent += cost
 		if r.budgetChanged != nil {
@@ -529,7 +534,11 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 		if ok {
 			record["run"] = r.runID
 		}
-		err := json.NewEncoder(gz).Encode(redactValue(redactValue(v, r.secret), r.nodeSecret))
+		value := redactValue(redactValue(v, r.secret), r.nodeSecret)
+		if r.client.plan != nil {
+			value = r.client.plan.auth.redact(value)
+		}
+		err := json.NewEncoder(gz).Encode(value)
 		if err == nil {
 			err = gz.Flush()
 		}
@@ -696,7 +705,11 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 				return
 			}
 		}
-		raw, _ := json.Marshal(body)
+		estimateBody := any(body)
+		if r.client.plan != nil {
+			estimateBody = planEstimateBody(body)
+		}
+		raw, _ := json.Marshal(estimateBody)
 		estimate := r.opts.prices().cost(Usage{PromptCacheMiss: int64(len(raw)), Completion: int64(r.opts.maxTokens)}, peak)
 		if !r.reserve(estimate) {
 			if r.admission != nil {
@@ -729,12 +742,32 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 		stats.Cost = totalCost
 		entry := map[string]any{"event": "request", "provider": r.opts.provider, "tier": r.opts.sailTier, "lane": lane, "task": t.ID, "attempt": j.attempt, "turn": turn, "usage": comp.Usage, "cost": cost, "latency_ms": comp.TotalMS, "first_token_ms": comp.FirstTokenMS, "http_status": comp.HTTPStatus, "retry_count": comp.RetryCount, "retry_reasons": comp.RetryReasons, "connection_id": comp.ConnectionID, "connection_ids": comp.ConnectionIDs, "connection_reused": comp.ConnectionReused, "bytes_sent": comp.BytesSent, "bytes_received": comp.BytesReceived, "finish_reason": comp.Finish, "tool_calls": len(comp.Message.ToolCalls)}
 		admission.addTo(entry)
+		if r.client.plan != nil {
+			entry["api_equivalent_usd"] = cost
+			if comp.PlanIncludeDropped {
+				r.log(map[string]any{"event": "plan_include_dropped", "lane": lane, "task": t.ID, "turn": turn})
+			}
+		}
 		denom := comp.Usage.PromptCacheHit + comp.Usage.PromptCacheMiss
 		if denom > 0 {
 			entry["cache_hit_share"] = float64(comp.Usage.PromptCacheHit) / float64(denom)
 		}
 		if e != nil {
 			stats.Outcome = "error"
+			var he *planHTTPError
+			if errors.As(e, &he) && (he.status == 403 || he.status == 503) {
+				r.mu.Lock()
+				if r.planFatal == nil {
+					r.planFatal = e
+				}
+				r.mu.Unlock()
+				r.drain()
+			}
+			if errors.Is(e, errPlanLimit) {
+				stats.Outcome = "plan_limit"
+				r.drain()
+				r.log(map[string]any{"event": "plan_limit", "lane": lane, "task": t.ID})
+			}
 			if errors.Is(e, errBoxBudget) {
 				stats.Outcome = "budget"
 			}
@@ -1028,7 +1061,7 @@ func (r *runState) accept(t task, attempt, turn int, u Usage, cost float64, regi
 func (r *runState) status(total int, print bool) {
 	r.mu.Lock()
 	busy, accepted, spent, u, reviewer := r.busy, len(r.accepted), r.spent, r.usage, r.reviewerUsage
-	if r.opts.boxRate > 0 {
+	if r.opts.boxRate > 0 && r.opts.provider != "openai-plan" {
 		spent = time.Since(r.started).Seconds() * r.opts.boxRate / 3600
 	}
 	census := map[string]int{}
@@ -1061,7 +1094,7 @@ func (r *runState) status(total int, print bool) {
 	if r.opts.boxRate > 0 {
 		value["reviewer_usage"] = reviewer
 		value["reviewer_deepseek_equivalent_usd"] = reviewer.Cost(false)
-		value["box_usd"] = spent
+		value["box_usd"] = time.Since(r.started).Seconds() * r.opts.boxRate / 3600
 		value["deepseek_equivalent_usd"] = u.Cost(false)
 	}
 	data, _ := json.MarshalIndent(value, "", "  ")
@@ -1070,7 +1103,7 @@ func (r *runState) status(total int, print bool) {
 		_ = os.Rename(temp, filepath.Join(r.opts.out, "status.json"))
 	}
 	if print && r.opts.boxRate > 0 {
-		fmt.Fprintf(os.Stderr, "box $%.6f vs DeepSeek-equivalent $%.6f (reviewer $%.6f; %d input, %d output tokens)\n", spent, u.Cost(false), reviewer.Cost(false), reviewer.PromptCacheHit+reviewer.PromptCacheMiss, reviewer.Completion)
+		fmt.Fprintf(os.Stderr, "box $%.6f vs DeepSeek-equivalent $%.6f (reviewer $%.6f; %d input, %d output tokens)\n", time.Since(r.started).Seconds()*r.opts.boxRate/3600, u.Cost(false), reviewer.Cost(false), reviewer.PromptCacheHit+reviewer.PromptCacheMiss, reviewer.Completion)
 	}
 	if print {
 		fmt.Fprintf(os.Stderr, "lanes %d accepted %d/%d $%.4f cache %.1f%% connections %d census %s\n", busy, accepted, total, spent, hit, r.client.connectionCount(), strings.Join(top, ","))
@@ -1104,6 +1137,9 @@ func runCommand(ctx context.Context, o runOptions) error {
 	}
 	if o.checkMode == "" {
 		o.checkMode = "lean"
+	}
+	if o.provider == "openai-plan" && o.checkMode == "review" {
+		return fmt.Errorf("openai-plan does not support model review (--check-mode review)")
 	}
 	if o.checkMode != "lean" && o.checkMode != "review" {
 		return fmt.Errorf("invalid --check-mode")
@@ -1264,8 +1300,11 @@ func runCommand(ctx context.Context, o runOptions) error {
 		spent := r.spent
 		r.mu.Unlock()
 		if o.boxRate > 0 {
-			spent = time.Since(r.started).Seconds() * o.boxRate / 3600
-			metrics.set("agentos_cost_usd_total", spent, "kind", "box")
+			boxSpent := time.Since(r.started).Seconds() * o.boxRate / 3600
+			if o.provider != "openai-plan" {
+				spent = boxSpent
+			}
+			metrics.set("agentos_cost_usd_total", boxSpent, "kind", "box")
 		}
 		metrics.set("agentos_budget_remaining_usd", math.Max(0, o.budget-spent))
 		metrics.set("agentos_inflight_requests", float64(len(r.admission)))
@@ -1295,6 +1334,9 @@ func runCommand(ctx context.Context, o runOptions) error {
 	r.client.configure(o)
 	if o.modelHTTP != nil {
 		r.client.client = o.modelHTTP
+	}
+	if err := r.client.configurePlan(o); err != nil {
+		return err
 	}
 	if o.metricsAddr != "" {
 		instrumentConnections(r.client.client, metrics)
@@ -1441,7 +1483,11 @@ func runCommand(ctx context.Context, o runOptions) error {
 		attempts := r.attemptResults[t.ID]
 		sum := attemptStats{Outcome: "error"}
 		if len(attempts) == 0 && r.isDrained() {
-			sum.Outcome = "drained"
+			if r.client.plan != nil && r.client.plan.isLimited() {
+				sum.Outcome = "plan_limit"
+			} else {
+				sum.Outcome = "drained"
+			}
 		}
 		if len(attempts) == 0 && o.boxRate > 0 && !r.reserve(0) {
 			sum.Outcome = "budget"
@@ -1487,15 +1533,23 @@ func runCommand(ctx context.Context, o runOptions) error {
 		}
 		r.log(map[string]any{"event": "task_end", "task": t.ID, "outcome": sum.Outcome, "failure_class": sum.Outcome, "attempts_used": len(attempts), "turns": sum.Turns, "usage": usage, "cost": sum.Cost, "wall_ms": sum.WallMS, "lean_checks": sum.LeanChecks, "last_lean_outcome": sum.LastLeanOutcome})
 	}
-	if ctx.Err() != nil {
+	if r.client.plan != nil && r.client.plan.isLimited() {
+		stop = "plan_limit"
+	} else if ctx.Err() != nil {
 		stop = "signal"
 	} else if r.isDrained() {
 		stop = "drain"
 	}
 	end := map[string]any{"event": "run_end", "stop_reason": stop, "spent": r.spent, "wall_ms": time.Since(r.started).Milliseconds()}
+	if r.client.plan != nil {
+		end["api_equivalent_usd"] = r.spent
+	}
 	if o.boxRate > 0 {
-		end["spent"] = time.Since(r.started).Seconds() * o.boxRate / 3600
-		end["box_usd"] = end["spent"]
+		boxSpent := time.Since(r.started).Seconds() * o.boxRate / 3600
+		if o.provider != "openai-plan" {
+			end["spent"] = boxSpent
+		}
+		end["box_usd"] = boxSpent
 		end["deepseek_equivalent_usd"] = r.usage.Cost(false)
 		end["reviewer_usage"] = r.reviewerUsage
 		end["reviewer_deepseek_equivalent_usd"] = r.reviewerUsage.Cost(false)
@@ -1510,6 +1564,9 @@ func runCommand(ctx context.Context, o runOptions) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if r.planFatal != nil {
+		return r.planFatal
 	}
 	if len(failedTasks) > 0 {
 		return fmt.Errorf("run failed for %d task(s): %s; see journal.jsonl for details", len(failedTasks), strings.Join(failedTasks, ", "))
@@ -1578,6 +1635,9 @@ func parseRun(args []string) error {
 	}
 	if err := configureProvider(f, &o); err != nil {
 		return err
+	}
+	if o.provider == "openai-plan" && o.checkMode == "review" {
+		return fmt.Errorf("openai-plan does not support model review (--check-mode review)")
 	}
 	if o.resume != "" && o.out == "" {
 		o.out = o.resume

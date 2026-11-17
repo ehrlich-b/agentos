@@ -121,22 +121,24 @@ type Message struct {
 	Reasoning  string     `json:"reasoning_content"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
+	planItems  []json.RawMessage
 }
 type completion struct {
-	Message          Message
-	Usage            Usage
-	Finish           string
-	Streamed         bool
-	HTTPStatus       int      `json:"http_status"`
-	RetryReasons     []string `json:"retry_reasons"`
-	RetryCount       int      `json:"retry_count"`
-	ConnectionID     string   `json:"connection_id"`
-	ConnectionIDs    []string `json:"connection_ids"`
-	ConnectionReused bool     `json:"connection_reused"`
-	BytesSent        int64    `json:"bytes_sent"`
-	BytesReceived    int64    `json:"bytes_received"`
-	FirstTokenMS     int64    `json:"first_token_ms"`
-	TotalMS          int64    `json:"total_ms"`
+	Message            Message
+	Usage              Usage
+	Finish             string
+	Streamed           bool
+	PlanIncludeDropped bool
+	HTTPStatus         int      `json:"http_status"`
+	RetryReasons       []string `json:"retry_reasons"`
+	RetryCount         int      `json:"retry_count"`
+	ConnectionID       string   `json:"connection_id"`
+	ConnectionIDs      []string `json:"connection_ids"`
+	ConnectionReused   bool     `json:"connection_reused"`
+	BytesSent          int64    `json:"bytes_sent"`
+	BytesReceived      int64    `json:"bytes_received"`
+	FirstTokenMS       int64    `json:"first_token_ms"`
+	TotalMS            int64    `json:"total_ms"`
 }
 
 func parseSSE(r io.Reader) (completion, error) { return parseSSEWithToken(r, nil) }
@@ -250,6 +252,7 @@ type modelClient struct {
 	provider, sailTier                   string
 	longStart                            bool
 	modelRetryMax                        time.Duration // generate only; zero keeps run behavior
+	plan                                 *planResponseClient
 }
 
 func newModelClient(base, key string, limits ...int) *modelClient {
@@ -347,6 +350,9 @@ func retryAfter(value string, now time.Time) time.Duration {
 	return d
 }
 func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() bool) (out completion, err error) {
+	if c.plan != nil {
+		return c.planRequest(ctx, body, canRetry...)
+	}
 	started := time.Now()
 	out.FirstTokenMS = -1
 	defer func() { out.TotalMS = time.Since(started).Milliseconds() }()

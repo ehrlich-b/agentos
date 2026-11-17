@@ -631,3 +631,49 @@ func TestSandboxProfileAndClientRules(t *testing.T) {
 		t.Fatalf("unexpected endpoint allowed: %v", err)
 	}
 }
+
+func TestPlanSandboxProfileOnlyAddsLiteralCredentials(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".config", "agentos")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	temp := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := sandboxProfile(exe, nil, out, temp, "443", "18471")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := planSandboxProfile(base, home, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(profile, base) {
+		t.Fatal("baseline profile changed")
+	}
+	otherProfile, err := sandboxProfile(exe, nil, out, temp, "443", "18471")
+	if err != nil || otherProfile != base {
+		t.Fatalf("other provider profile changed: %v", err)
+	}
+	canonical, err := canonicalExisting(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"openai-plan.json", "openai-plan.json.lock", "openai-plan.json.tmp"} {
+		want := "(allow file-read* file-write* (literal " + sbQuote(filepath.Join(canonical, name)) + "))"
+		if !strings.Contains(profile, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+	host := "(allow file-read* (literal " + sbQuote(filepath.Join(canonical, "openai-host-id")) + "))"
+	if !strings.Contains(profile, host) || strings.Contains(profile, "(subpath "+sbQuote(canonical)) {
+		t.Fatal("invalid credential grants")
+	}
+	if _, err = planSandboxProfile(base, home, home); err == nil {
+		t.Fatal("credential directory exposed via output")
+	}
+}

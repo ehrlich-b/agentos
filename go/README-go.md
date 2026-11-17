@@ -114,6 +114,27 @@ durations. `--long-start` defaults the first-token window to 20 minutes and
 protects it from the lane watchdog. In model review mode it also disables the
 overall review deadline; the model first-token and stream-idle timers still apply.
 
+Sign in with ChatGPT to use plan-backed inference:
+
+```sh
+agentos login openai
+agentos models --provider openai-plan
+agentos run --provider openai-plan --model gpt-6-luna \
+  --tasks tasks.jsonl --image image.tar.gz --out output --lanes 2 \
+  --attempts 2 --budget-usd 1 --lean-url http://127.0.0.1:18471 \
+  --node-secret-file /path/to/node-secret
+agentos logout openai
+```
+
+`login` and `logout` run as trusted interactive commands without the process
+sandbox. Login opens a browser unless `--no-browser` is specified; the default
+callback port is 1455. Both `run` and `generate` support plan inference; model
+review (`--check-mode review`) is unavailable with this provider. Plan usage has
+no dollar price, so `api_equivalent_usd` uses the configured per-model API
+prices for budgeting. An unrecognized model requires `--price`. A budget is
+reserved before each request, but Responses does not support an output-token
+limit here, so a single response can exceed the remaining estimate.
+
 ## Model request admission
 
 For throughput-oriented `run` and `generate` workloads, use refill admission:

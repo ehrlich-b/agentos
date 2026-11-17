@@ -63,6 +63,18 @@ Set `AGENTOS_SANDBOX_DEBUG=1` to add SBPL denial logging. The optional
 execution; it contains local paths. See README-go.md for the offline diagnostic
 test and log command.
 
+For `openai-plan`, the credential is stored in
+`~/.config/agentos/openai-plan.json` (mode 0600); its lock and temporary file
+are in the same directory, alongside the stable `openai-host-id`. The model
+client and refresh process run inside AgentOS. Access, refresh, and ID tokens
+are redacted from errors, journals, transcripts, and model output before tools
+can write to a world. The plan profile grants literal read/write access to the
+credential, lock, and temporary paths and read access to the host ID. The
+sandboxed HTTP client pins `api.openai.com:443` and `auth.openai.com:443` to
+addresses resolved by the parent; as above, the kernel profile itself can only
+restrict the port, not the hostname. Live sandbox enforcement remains to be
+verified on a Mac that allows nesting.
+
 ## Threat model and current controls
 
 Model-generated shell commands and Lean proofs are hostile. They must not read
@@ -96,6 +108,27 @@ messages and arrays. Model-client errors redact the API key. The API key is
 still retained by both run state and the model client to support redaction; it
 is not yet confined solely to the client. No claim is made about secrets hidden
 inside arbitrary encodings or process crash dumps.
+
+## Experimental ChatGPT plan credentials
+
+`agentos login openai` and `agentos logout openai` are trusted interactive
+commands and do not enter the run sandbox. Credentials are stored in
+`~/.config/agentos/openai-plan.json` (mode 0600); the stable host identifier is
+in `~/.config/agentos/openai-host-id` (mode 0600). Refresh uses an adjacent
+lock and writes `openai-plan.json.tmp` before renaming. Revocation failures are
+reported after the local credential file is removed. The authorization URL for
+a returning login contains an ID token hint and is printed for the user; treat
+terminal output from login as sensitive.
+
+Plan inference is not yet connected to worlds, journals, or the sandboxed run
+client. Before enabling it, the sandbox needs provider-specific literal file
+grants and an auth-host network path. This will weaken the guarantee: a
+compromised client process can rewrite its plan credential file and reach the
+OpenAI authentication host. Existing model-host restrictions are client-level,
+not kernel hostname enforcement, as explained above. The implementation must
+keep all plan tokens out of worlds, journals, transcripts and logs, including
+across refreshes; that property has not yet been verified for a running plan
+inference.
 
 ## Remaining blockers
 

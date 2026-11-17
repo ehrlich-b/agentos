@@ -710,7 +710,11 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 				body["chat_template_kwargs"] = map[string]any{"reasoning_effort": r.opts.effort}
 			}
 		}
-		raw, _ := json.Marshal(body)
+		estimateBody := any(body)
+		if r.client.plan != nil {
+			estimateBody = planEstimateBody(body)
+		}
+		raw, _ := json.Marshal(estimateBody)
 		estimate := r.opts.prices().cost(Usage{PromptCacheMiss: int64(len(raw)), Completion: int64(r.opts.maxTokens)}, peak)
 		if !r.reserveGenerate(ctx, estimate) {
 			if ctx.Err() != nil {
@@ -730,11 +734,28 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 		g.checkYield(false, "yield_guard")
 		entry := map[string]any{"event": "request", "provider": r.opts.provider, "tier": r.opts.sailTier, "lane": lane, "task": item.ID, "turn": turn, "usage": comp.Usage, "cost": cost, "latency_ms": comp.TotalMS, "finish_reason": comp.Finish, "retry_count": comp.RetryCount, "retry_reasons": comp.RetryReasons}
 		admission.addTo(entry)
+		if r.client.plan != nil {
+			entry["api_equivalent_usd"] = cost
+			if comp.PlanIncludeDropped {
+				r.log(map[string]any{"event": "plan_include_dropped", "lane": lane, "task": item.ID, "turn": turn})
+			}
+		}
 		if err != nil {
 			entry["error"] = err.Error()
 		}
 		r.log(entry)
 		if err != nil {
+			var he *planHTTPError
+			if errors.As(err, &he) && (he.status == 403 || he.status == 503) {
+				outcome = "error"
+				cancel(err)
+				return
+			}
+			if errors.Is(err, errPlanLimit) {
+				outcome = "plan_limit"
+				r.log(map[string]any{"event": "plan_limit", "lane": lane, "task": item.ID})
+				return
+			}
 			if errors.Is(err, errModelRetryExhausted) {
 				outcome = "model_unavailable"
 				cancel(err)
@@ -1114,6 +1135,9 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	if o.modelHTTP != nil {
 		r.client.client = o.modelHTTP
 	}
+	if err := r.client.configurePlan(o); err != nil {
+		return err
+	}
 	if r.metrics != nil {
 		instrumentConnections(r.client.client, r.metrics)
 	}
@@ -1170,6 +1194,10 @@ func generateCommand(ctx context.Context, o runOptions) error {
 			go func(lane int) {
 				defer wg.Done()
 				for item := range jobs {
+					if r.client.plan != nil && r.client.plan.isLimited() {
+						markPending(item, "plan_limit")
+						continue
+					}
 					if ctx.Err() != nil {
 						markPending(item, "canceled")
 						continue
@@ -1223,7 +1251,12 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	close(done)
 	<-statusDone
 	g.status(len(items))
-	r.log(map[string]any{"event": "run_end", "spent": r.spent})
+	end := map[string]any{"event": "run_end", "spent": r.spent}
+	if r.client.plan != nil && r.client.plan.isLimited() {
+		end["stop_reason"] = "plan_limit"
+		end["api_equivalent_usd"] = r.spent
+	}
+	r.log(end)
 	if err := ctx.Err(); err != nil {
 		return context.Cause(ctx)
 	}

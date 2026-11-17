@@ -19,6 +19,12 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "models":
+		err = parsePlanModels(os.Args[2:])
+	case "login":
+		err = parsePlanLogin(os.Args[2:])
+	case "logout":
+		err = parsePlanLogout(os.Args[2:])
 	case "image":
 		f := flag.NewFlagSet("image", flag.ContinueOnError)
 		out := f.String("out", "", "output tar.gz")
@@ -89,5 +95,5 @@ func main() {
 	}
 }
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: agentos {run|generate|report|check-candidates|image|shell|node|peak|fakeapi|fakevllm}")
+	fmt.Fprintln(os.Stderr, "usage: agentos {login|logout|models|run|generate|report|check-candidates|image|shell|node|peak|fakeapi|fakevllm}")
 }

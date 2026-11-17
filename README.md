@@ -11,9 +11,11 @@ A single Go binary (`go/`) that runs many model-driven agent sessions in one pro
   implements a subset of common Unix commands. Agents never get a host shell.
 - Lean 4 checks go to a separate `agentos node` process. On Linux the node runs Lean inside bubblewrap with resource
   limits.
-- The model client streams OpenAI-style Chat Completions with tool calls. Providers today are DeepSeek (the default) and
-  Sail Research (`--provider sail --sail-tier asap|balanced`). Signing in with a ChatGPT plan, through OpenAI's
-  documented flow for open-source apps, is in progress.
+- The model client streams OpenAI-style Chat Completions with tool calls. Providers are DeepSeek (the default) and
+  Sail Research (`--provider sail --sail-tier asap|balanced`).
+- `--provider openai-plan` uses a ChatGPT plan through OpenAI's documented "ChatGPT plan usage" flow for open-source apps
+  (Sign in with ChatGPT), which calls the public Responses API. Sign in with `agentos login openai`. Usage counts against
+  your plan's limits like any other app. This path is new and has had little live testing.
 - Runs write a journal, status and accepted results to disk, enforce a dollar budget, and have admission control for
   how many model requests are in flight.
 
