@@ -1,0 +1,6 @@
+[
+ "echo ~root",
+ "printf '%s\\n' ~root",
+ "echo $SRANDOM",
+ "time :"
+]

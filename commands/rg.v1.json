@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "command": "rg",
+  "adapter": "native_search",
+  "unknown_options": "reject",
+  "duplicate_values": "last-wins",
+  "positionals": {"pattern": "required-unless-files-or-explicit", "paths": "path-list"},
+  "options": {
+    "pattern": {"flags": ["-e"], "type": "pattern"},
+    "line_number": {"flags": ["-n", "--line-number"], "type": "boolean"},
+    "ignore_case": {"flags": ["-i", "--ignore-case"], "type": "boolean"},
+    "fixed_strings": {"flags": ["-F"], "type": "boolean"},
+    "quiet": {"flags": ["-q"], "type": "boolean"},
+    "files_with_matches": {"flags": ["-l"], "type": "boolean"},
+    "count": {"flags": ["-c"], "type": "boolean"},
+    "recursive": {"flags": ["-r", "-R"], "type": "boolean"},
+    "with_filename": {"flags": ["-H"], "type": "boolean"},
+    "no_filename": {"flags": ["-h"], "type": "boolean"},
+    "no_heading": {"flags": ["--no-heading"], "type": "boolean"},
+    "files": {"flags": ["--files"], "type": "boolean"},
+    "hidden": {"flags": ["--hidden"], "type": "boolean"},
+    "extended_regexp": {"flags": ["-E"], "type": "boolean"},
+    "glob": {"flags": ["-g", "--glob"], "type": "glob"},
+    "include": {"flags": ["--include"], "type": "glob"},
+    "max_count": {"flags": ["-m", "--max-count"], "type": "nonnegative-integer"}
+  }
+}

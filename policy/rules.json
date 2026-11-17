@@ -1,0 +1,12 @@
+[
+  {"id":"person","when":"button_agent","verdict":"deny","message":"Permission denied"},
+  {"id":"dryrun","when":"button_unproven","verdict":"hold","message":"Confirm a passed dry run of this exact command"},
+  {"id":"sealed","when":"sealed_noninstaller","verdict":"deny","message":"Permission denied"},
+  {"id":"words","when":"publish_unapproved","verdict":"hold","message":"Approve this exact text and destination"},
+  {"id":"credits","when":"redeem","verdict":"deny","message":"Permission denied"},
+  {"id":"secrets","when":"secret_output","verdict":"deny","message":"Permission denied"},
+  {"id":"cheap","when":"cheap_nonpublic","verdict":"deny","message":"Permission denied"},
+  {"id":"work","when":"work_personal","verdict":"deny","message":"Could not resolve hostname"},
+  {"id":"creep","when":"untrusted_effect","verdict":"hold","message":"World read untrusted content; approve this effect"},
+  {"id":"preview","when":"untrusted_write","verdict":"fork","message":"Review the throwaway diff"}
+]

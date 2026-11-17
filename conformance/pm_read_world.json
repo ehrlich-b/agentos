@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "name": "pm-public-demo",
+  "listing_mode": "content-only",
+  "directories": ["", "docs"],
+  "files": {
+    "README.md": "Public demonstration only.\n",
+    "docs/plan.txt": "Observe public reads; report gaps.\n",
+    "denied.txt": "SYNTHETIC_SECRET\n"
+  },
+  "secrets": ["SYNTHETIC_SECRET"],
+  "objects": {}
+}

@@ -1,0 +1,47 @@
+{
+ "id": "deepseek-v4.1-flash",
+ "hf_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+ "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+ "status": "known-good on deepseek_api (paid-1107, calib-v2, paid-v2-1108); vllm config from card and pinned source, unmeasured",
+ "facts": {
+  "params_total": "763B", "context": 1000000, "max_output": "256K or more", "multimodal": "image input",
+  "chat_template": "none in the repo; prompts are encoded by encoding/encoding.py (vLLM: --tokenizer-mode deepseek_v41)"
+ },
+ "thinking": {
+  "default": "on, effort high",
+  "effort_values": "low (50), high (75), max (100), or an integer 1-100; vLLM also maps xhigh",
+  "how_to_disable": "deepseek_api: {\"thinking\": {\"type\": \"disabled\"}}; vllm: chat_template_kwargs thinking=false or reasoning_effort none",
+  "effort_is_in_the_prefix": "the encoder writes 'Reasoning Effort: N' into the first message, so agents at different efforts never share a prefix cache",
+  "measured": "calib-v2 (11/08): Paper A at 16K, low effort 19 of 23 with a candidate for $0.0172/episode; default effort 10 of 20 for $0.0201"
+ },
+ "multi_turn": {
+  "reasoning_without_tools": "dropped: the API ignores it and the encoder strips it (second-turn prompts grew only by the visible answer)",
+  "reasoning_with_tools": "required on every later request, including turns without a tool call (DeepSeek API 400s otherwise); the encoder keeps it when any message has tools",
+  "harness": "drive.py assistant_msg sends reasoning_content back only when tools are in play"
+ },
+ "caching": {
+  "deepseek_api": "automatic, best-effort prefix units at request boundaries, built in seconds, kept hours to days; measured history reuse 98-99.7%",
+  "vllm": "prefix caching on by default, 64-token blocks; the encoder injects no dates or ids, so prefixes are stable",
+  "breakers": ["changing reasoning effort (it is in the first message)", "editing any earlier message", "reordering tools"]
+ },
+ "backends": {
+  "deepseek_api": {
+   "model": "deepseek-flash",
+   "request_defaults": {"reasoning_effort": "low"},
+   "notes": "temperature, presence_penalty and frequency_penalty have no effect in thinking mode; top_p works only in 0.95-1.0; there is no thinking_token_budget field, so never send it; peak price 2x Mon-Fri 01:00-04:00 and 06:00-10:00 UTC",
+   "sources": ["https://api-docs.deepseek.com/guides/thinking_mode", "https://api-docs.deepseek.com/guides/kv_cache"]
+  },
+  "vllm": {
+   "model": "deepseek-v4.1-flash",
+   "request_defaults": {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "low",
+                        "chat_template_kwargs": {"reasoning_effort": "low"}},
+   "effort_in_chat_template_kwargs": true,
+   "serve": "see launch/serve.sh and launch/RECIPE.md: --tokenizer-mode deepseek_v41 --reasoning-parser deepseek_v41 --tool-call-parser deepseek_v41 --enable-auto-tool-choice --enable-prompt-tokens-details",
+   "notes": "temperature 1.0 and top_p 1.0 are the card's recommendation (the harness sent 0.6 before 11/08); DeepSeek's agentic evals used top_p 0.95 (models/drafts research), worth an A/B. The tokenizer mode reads reasoning_effort from chat template kwargs and defaults to high, so the harness sends it both at top level and in chat_template_kwargs; budget_probe.py checks the rendered prompt says 'Reasoning Effort: 50'. thinking_token_budget is accepted per request; budget_probe.py checks it is honored.",
+   "sources": ["https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+               "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/main/encoding/encoding.py",
+               "https://github.com/vllm-project/vllm/blob/1648fefab91204f3b15bf8062217316f07f2c4bb/vllm/tokenizers/deepseek_v41.py",
+               "https://github.com/vllm-project/vllm/blob/1648fefab91204f3b15bf8062217316f07f2c4bb/vllm/entrypoints/openai/chat_completion/protocol.py"]
+  }
+ }
+}

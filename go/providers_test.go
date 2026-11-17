@@ -1,0 +1,166 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSailPresetsAndHeader(t *testing.T) {
+	for _, tier := range []string{"balanced", "asap"} {
+		t.Run(tier, func(t *testing.T) {
+			f := flag.NewFlagSet("test", flag.ContinueOnError)
+			var o runOptions
+			providerFlags(f, &o)
+			if err := f.Parse([]string{"--provider=sail", "--sail-tier=" + tier}); err != nil {
+				t.Fatal(err)
+			}
+			if err := configureProvider(f, &o); err != nil {
+				t.Fatal(err)
+			}
+			if o.baseURL != "https://api.sailresearch.com/v1" || o.model != "deepseek-ai/DeepSeek-V4.1-Flash-1017" {
+				t.Fatalf("preset: %+v", o)
+			}
+			c := newModelClient("http://fake", "key")
+			c.configure(o)
+			c.client = &http.Client{Transport: testTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("X-Sail-Completion-Window"); got != tier {
+					t.Errorf("header=%q", got)
+				}
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			})}}
+			if _, err := c.request(context.Background(), map[string]any{}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	f := flag.NewFlagSet("test", flag.ContinueOnError)
+	var o runOptions
+	providerFlags(f, &o)
+	_ = f.Parse([]string{"--provider=sail", "--sail-tier=flex"})
+	if err := configureProvider(f, &o); err == nil || !strings.Contains(err.Error(), "Responses background mode") {
+		t.Fatalf("%v", err)
+	}
+}
+func TestProviderPricingAndUsage(t *testing.T) {
+	var u Usage
+	if err := json.Unmarshal([]byte(`{"prompt_tokens":1000000,"prompt_tokens_details":{"cached_tokens":600000},"completion_tokens":1000000,"completion_tokens_details":{"reasoning_tokens":3}}`), &u); err != nil {
+		t.Fatal(err)
+	}
+	u.normalize()
+	if u.PromptCacheHit != 600000 || u.PromptCacheMiss != 400000 || u.Details.Reasoning != 3 {
+		t.Fatalf("%+v", u)
+	}
+	if cost := (runOptions{provider: "sail", sailTier: "balanced"}).prices().cost(u, false); math.Abs(cost-.251) > 1e-12 {
+		t.Fatal(cost)
+	}
+	if err := json.Unmarshal([]byte(`{"prompt_tokens":100,"prompt_cache_hit_tokens":20,"prompt_cache_miss_tokens":80,"prompt_tokens_details":{"cached_tokens":99}}`), &u); err != nil {
+		t.Fatal(err)
+	}
+	u.normalize()
+	if u.PromptCacheHit != 20 || u.PromptCacheMiss != 80 {
+		t.Fatal(u)
+	}
+}
+func TestRetryAfter(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, v := range []struct {
+		value string
+		want  time.Duration
+	}{{"12", 12 * time.Second}, {"1000000000000", 10 * time.Minute}, {"9999999999999999999999999999", 10 * time.Minute}, {now.Add(11 * time.Minute).Format(http.TimeFormat), 10 * time.Minute}, {now.Add(30 * time.Second).Format(http.TimeFormat), 30 * time.Second}, {"-2", 0}, {"garbage", 0}} {
+		if got := retryAfter(v.value, now); got != v.want {
+			t.Fatalf("%s: %s", v.value, got)
+		}
+	}
+	calls := 0
+	c := newModelClient("http://fake", "")
+	c.client = &http.Client{Transport: testTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(429)
+			return
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	})}}
+	start := time.Now()
+	res, err := c.request(context.Background(), map[string]any{})
+	if err != nil || time.Since(start) < 1900*time.Millisecond || len(res.RetryReasons) != 1 || res.RetryReasons[0] != "overloaded" {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+func TestLongStartProtectsWatchdog(t *testing.T) {
+	for _, long := range []bool{false, true} {
+		t.Run(fmt.Sprint(long), func(t *testing.T) {
+			c := newModelClient("http://fake", "")
+			c.longStart = long
+			c.firstTokenTimeout = 200 * time.Millisecond
+			c.client = &http.Client{Transport: testTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, ": keepalive\n\n")
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-time.After(80 * time.Millisecond):
+					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+				case <-r.Context().Done():
+				}
+			})}}
+			ctx, w := startLaneWatchdog(context.Background(), 25*time.Millisecond)
+			result, err := c.request(ctx, map[string]any{})
+			fired := w.stop()
+			if long && (err != nil || fired || result.Message.Content != "ok") {
+				t.Fatalf("%+v %v fired=%v", result, err, fired)
+			}
+			if !long && (!fired || err == nil) {
+				t.Fatalf("%+v %v fired=%v", result, err, fired)
+			}
+		})
+	}
+}
+func TestDeepseekBodyUnchanged(t *testing.T) {
+	c := newModelClient("http://fake", "")
+	c.client = &http.Client{Transport: testTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		want := `{"messages":[{"role":"user","content":"hello","reasoning_content":""}],"model":"deepseek-flash","stream":true}`
+		if string(b) != want {
+			t.Errorf("body=%s", b)
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	})}}
+	_, err := c.request(context.Background(), map[string]any{"model": "deepseek-flash", "messages": []Message{{Role: "user", Content: "hello"}}, "stream": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommentsBeforeFirstToken(t *testing.T) {
+	var called int
+	c, err := parseSSEWithToken(strings.NewReader(": keepalive\n\ndata: {\"choices\":[{\"delta\":{}}]}\n\ndata: [DONE]\n\n"), func() { called++ })
+	if err != nil || called != 0 || c.Streamed {
+		t.Fatalf("%+v %v tokens=%d", c, err, called)
+	}
+}
+func TestOverloaded503Waits(t *testing.T) {
+	calls := 0
+	c := newModelClient("http://fake", "")
+	c.client = &http.Client{Transport: testTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(503)
+		fmt.Fprint(w, `{"error":{"code":"model_capacity_unavailable"}}`)
+	})}}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	out, err := c.request(ctx, map[string]any{})
+	if err == nil || calls != 1 || len(out.RetryReasons) == 0 || out.RetryReasons[0] != "overloaded" {
+		t.Fatalf("calls=%d %+v %v", calls, out, err)
+	}
+}

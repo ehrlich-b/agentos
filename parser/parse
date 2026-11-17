@@ -1,0 +1,16 @@
+#!/bin/sh
+# Build the pinned parser on first use; keep generated files in this checkout.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+rebuild=0
+[ -x "$root/parse.bin" ] || rebuild=1
+for source in "$root"/*.go "$root/go.mod" "$root/go.sum"; do
+    [ ! "$source" -nt "$root/parse.bin" ] || rebuild=1
+done
+if [ "$rebuild" = 1 ]; then
+    mkdir -p "$root/.build-tmp"
+    (cd "$root" && TMPDIR="$root/.build-tmp" GOTMPDIR="$root/.build-tmp" go build -p 2 -o "$root/.build-tmp/parse.$$" .)
+    mv "$root/.build-tmp/parse.$$" "$root/parse.bin"
+fi
+[ "${1:-}" != --build ] || exit 0
+exec "$root/parse.bin" "$@"

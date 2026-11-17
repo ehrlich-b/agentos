@@ -1,0 +1,9 @@
+__pycache__/
+parser/parse.bin
+parser/.build-tmp/
+.test-tmp/
+*.bundle
+go/agentos
+agentos-*-linux-amd64
+BRIEF-*.md
+.gocache/

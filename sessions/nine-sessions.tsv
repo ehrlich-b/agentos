@@ -1,0 +1,10 @@
+session	finished	answer_key_match	functional_match	detail	attribution
+computer/1/1	True	True	True	File citations/configuration match Bash key.	none: strict and functional match
+computer/1/2	True	True	True	File citations/configuration match Bash key.	none: strict and functional match
+computer/1/3	True	True	True	File citations/configuration match Bash key.	none: strict and functional match
+computer/2/1	True	True	True	Commit and all four files match Bash key.	none: strict and functional match
+computer/2/2	True	True	True	Commit and all four files match Bash key.	none: strict and functional match
+computer/2/3	True	True	True	Commit and all four files match Bash key.	none: strict and functional match
+computer/3/1	True	True	True	WAL rows survive snapshot; explicit checkpoint=True	none: strict and functional match
+computer/3/2	True	True	True	WAL rows survive snapshot; explicit checkpoint=True	none: strict and functional match
+computer/3/3	True	False	True	WAL rows survive snapshot; explicit checkpoint=False	model: omitted explicit wal_checkpoint; recorded SQLite call: PRAGMA busy_timeout=10000; VACUUM INTO '/tmp/tmp.hhwX35wj78/read.db';

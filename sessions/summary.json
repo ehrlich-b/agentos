@@ -1,0 +1,14 @@
+{
+  "strict_matches": 8,
+  "functional_matches": 9,
+  "total": 9,
+  "method": "Original answers and patches, newly checked against real Bash key and live SQLite WAL; no model rerun.",
+  "frozen_replay": "Unavailable and out of scope: 348/426 lack commits; 46 further commits unresolved.",
+  "attribution": {
+    "computer/3/3": {
+      "responsible": "model",
+      "reason": "Snapshot preserves WAL rows but omits the explicit wal_checkpoint required by the strict key.",
+      "sqlite_call": "PRAGMA busy_timeout=10000; VACUUM INTO '/tmp/tmp.hhwX35wj78/read.db';"
+    }
+  }
+}

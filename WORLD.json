@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "name": "desk",
+  "directories": [
+    "",
+    "notes"
+  ],
+  "files": {
+    "notes/hello.txt": "Hello from desk.\n"
+  },
+  "objects": {
+    "counter/value": {
+      "count": 2
+    }
+  },
+  "git": {
+    "head": "189258e1c76d2d018310ca7b99ae24baf5072d24",
+    "commits": {
+      "189258e1c76d2d018310ca7b99ae24baf5072d24": {
+        "sha": "189258e1c76d2d018310ca7b99ae24baf5072d24",
+        "subject": "Create the desk world.",
+        "body": "",
+        "author": "Bryan Ehrlich",
+        "parents": [],
+        "files": {
+          "notes/hello.txt": "Hello from desk.\n"
+        },
+        "changed": [
+          "notes/hello.txt"
+        ],
+        "log": "commit 189258e1c76d2d018310ca7b99ae24baf5072d24\nAuthor: Bryan Ehrlich <ehrlich.bryan@gmail.com>\nDate:   Thu Nov 12 12:00:00 2026 +0000\n\n    Create the desk world.\n",
+        "show": "commit 189258e1c76d2d018310ca7b99ae24baf5072d24\nAuthor: Bryan Ehrlich <ehrlich.bryan@gmail.com>\nDate:   Thu Nov 12 12:00:00 2026 +0000\n\n    Create the desk world.\n\ndiff --git a/notes/hello.txt b/notes/hello.txt\nnew file mode 100644\nindex 0000000..3db17c6\n--- /dev/null\n+++ b/notes/hello.txt\n@@ -0,0 +1 @@\n+Hello from desk.\n",
+        "patch": "diff --git a/notes/hello.txt b/notes/hello.txt\nnew file mode 100644\nindex 0000000..3db17c6\n--- /dev/null\n+++ b/notes/hello.txt\n@@ -0,0 +1 @@\n+Hello from desk.\n",
+        "name_status": "A\tnotes/hello.txt\n",
+        "stat": " notes/hello.txt | 1 +\n 1 file changed, 1 insertion(+)\n"
+      }
+    }
+  },
+  "provenance": {
+    "revision": "189258e1c76d2d018310ca7b99ae24baf5072d24",
+    "provider": "pinned git objects"
+  },
+  "methods": {
+    "counter/value": [
+      "get",
+      "set",
+      "update"
+    ]
+  },
+  "listing_mode": "virtual"
+}

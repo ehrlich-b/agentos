@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "public_references": ["fixture:pm-public-demo"],
+  "window": {"start": "2026-11-12T12:00:00Z", "end": "2026-11-13T12:00:00Z"},
+  "capture_intervals": [
+    {"start": "2026-11-12T12:00:00Z", "end": "2026-11-12T13:00:00Z"},
+    {"start": "2026-11-13T11:00:00Z", "end": "2026-11-13T12:00:00Z"}
+  ],
+  "requests": [
+    {"id": "r1", "timestamp": "2026-11-12T12:01:00Z", "command": "cat README.md"},
+    {"id": "r2", "timestamp": "2026-11-12T12:02:00Z", "command": "ls -la"},
+    {"id": "r3", "timestamp": "2026-11-12T12:03:00Z", "command": "cat denied.txt"},
+    {"id": "r4", "timestamp": "2026-11-13T11:01:00Z", "command": "cat docs/plan.txt"},
+    {"id": "r5", "timestamp": "2026-11-13T11:01:00Z", "command": "cat docs/plan.txt"},
+    {"id": "r6", "timestamp": "2026-11-13T11:02:00Z", "command": "sed -ni s/public/private/ README.md"},
+    {"id": "r7", "timestamp": "2026-11-13T11:03:00Z", "command": "cat absent.txt"}
+  ]
+}

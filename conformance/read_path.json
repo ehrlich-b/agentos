@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "public_repo": "https://gitlab.com/ehrlich-b/go-ublk",
+  "commit": "3cc01064d4b0a8a13387f2a9920e41cb2c9faf9c",
+  "cases": [
+    {
+      "id": "R01",
+      "command": "ls"
+    },
+    {
+      "id": "R02",
+      "command": "ls -la",
+      "refusal": "host metadata and .git are outside the imported content world"
+    },
+    {
+      "id": "R03",
+      "command": "ls docs"
+    },
+    {
+      "id": "R04",
+      "command": "cat go.mod"
+    },
+    {
+      "id": "R05",
+      "command": "head -n 30 README.md"
+    },
+    {
+      "id": "R06",
+      "command": "tail -n 20 README.md"
+    },
+    {
+      "id": "R07",
+      "command": "sed -n 1,40p README.md"
+    },
+    {
+      "id": "R08",
+      "command": "wc -l README.md"
+    },
+    {
+      "id": "R09",
+      "command": "grep -n ublk README.md"
+    },
+    {
+      "id": "R10",
+      "command": "grep -c ublk README.md"
+    },
+    {
+      "id": "R11",
+      "command": "grep -rn 'func New' ."
+    },
+    {
+      "id": "R12",
+      "command": "grep -rl ublk --include=*.go . | head"
+    },
+    {
+      "id": "R13",
+      "command": "find . -name '*.go' | sort | head -20"
+    },
+    {
+      "id": "R14",
+      "command": "cut -c1-80 README.md | head -5"
+    },
+    {
+      "id": "R15",
+      "command": "sort go.mod | uniq"
+    },
+    {
+      "id": "R16",
+      "command": "git log --oneline -5"
+    },
+    {
+      "id": "R17",
+      "command": "git log -1 --format=%H"
+    },
+    {
+      "id": "R18",
+      "command": "git show --stat HEAD"
+    },
+    {
+      "id": "R19",
+      "command": "git ls-files | wc -l"
+    },
+    {
+      "id": "R20",
+      "command": "git diff --stat HEAD~1 HEAD"
+    }
+  ]
+}

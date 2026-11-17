@@ -1,0 +1,6 @@
+[
+  {"name":"midline declaration", "proof":"by trivial; theorem evil : True := by trivial", "allowed":false},
+  {"name":"unterminated block comment", "proof":"by trivial\n/-", "allowed":false},
+  {"name":"bidi control", "proof":"by trivial\u202e", "allowed":false},
+  {"name":"qualified uppercase name", "proof":"by exact Module.End", "allowed":true}
+]

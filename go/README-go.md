@@ -1,0 +1,469 @@
+# AgentOS Go prototype
+
+This is an incomplete first cut, not yet suitable for an unattended proof run.
+The virtual shell and Lean node have not received a security review, and the
+Linux jail has not been exercised against a real Lean installation. See SECURITY.md
+for the unresolved isolation gaps. `run` refuses to start by default because
+the process sandbox is not implemented; `--no-sandbox` explicitly bypasses it.
+
+Build and test offline with Go 1.26 or newer:
+
+```sh
+GOFLAGS=-mod=vendor GOTOOLCHAIN=local GOCACHE="$PWD/.gocache" GOPROXY=off go build -o agentos .
+GOFLAGS=-mod=vendor GOTOOLCHAIN=local GOCACHE="$PWD/.gocache" GOPROXY=off go test -v ./...
+```
+
+The subcommands are:
+
+```sh
+agentos image --out image.tar.gz --add 'tauceti=/path/to/project:**/*.lean,*.md,docs/**'
+agentos shell --image image.tar.gz 'ls /work/tauceti'
+agentos peak
+agentos node --base /path/to/project --env /path/to/env.sh --listen 127.0.0.1:18471 --slots 2 --work /path/to/work --secret-file /path/to/node-secret
+agentos run --tasks tasks.jsonl --image image.tar.gz --out output --lanes 2 --attempts 2 --budget-usd 1 --lean-url http://127.0.0.1:18471 --node-secret-file /path/to/node-secret --no-sandbox
+```
+
+`image` reads real local files. `shell` interprets commands against an in-memory
+copy-on-write world; the image is mounted under `/work`. `run` contacts the
+configured model and Lean endpoints, reads its key file, and writes the journal,
+status, and accepted packets to disk. `node` starts actual Lean processes on
+Linux inside bubblewrap. `--lean-ssh` additionally starts a real SSH tunnel.
+The test suite uses disposable keys and the fake model and Lean handlers.
+
+For the Linux node, `ELAN_HOME` identifies the toolchain (default `~/.elan`),
+and `AGENTOS_LEAN_READONLY_PATHS` may list additional absolute cache paths,
+separated by `:`. Only add paths the trusted environment script needs; the
+script is sourced inside the jail. `AGENTOS_LEAN_TIMEOUT` is a positive Go
+duration, default `150s`, applied separately to each Lean invocation. The
+node requires bubblewrap and `/usr/bin/prlimit`, `nice`, and bash. The jail
+limits and their significant limitations are described in SECURITY.md.
+Use `go test -v` when checking for environment-dependent skips: ordinary
+`go test` suppresses a passing package's skip messages.
+
+On macOS, run the sandbox enforcement tests and collect recent denial logs
+with this command (it prints the logs even if a test fails):
+
+```sh
+(AGENTOS_SANDBOX_DEBUG=1 GOFLAGS=-mod=vendor GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off go test -count=1 -v -run '^(TestSandboxEnforcement|TestSandboxRunIntegration)$' .; test_status=$?; /usr/bin/log show --style compact --last 2m --predicate 'eventMessage CONTAINS[c] "deny"'; exit "$test_status")
+```
+
+The tests use local fake services and disposable credentials. If a test fails
+after profile capture starts, it prints the path to a retained profile file;
+an empty file means profile generation did not complete. The profile contains
+local paths, so treat it and the system logs as diagnostic data.
+
+The shell implements a subset of Unix command options, including a limited
+`awk` expression language that rejects unsupported programs. The SSH tunnel's
+readiness and failure handling, the Linux jail and real
+Lean's diagnostics and axiom output need further validation. The node listens
+on loopback only; its proof filter and jail should not be treated as a reviewed
+security boundary. The local in-process HTTP tests avoid opening sockets because
+this development environment denies local listener binds.
+
+For a local simulated model, use a disposable key file (any nonempty bearer
+value is accepted) and run:
+
+```sh
+agentos fakeapi --listen 127.0.0.1:18480 --chaos '429=0.02,500=0.01,cut=0.01,slow=0.01,tps=2000'
+agentos run --base-url http://127.0.0.1:18480 --key-file /path/to/test-key --node-secret-file /path/to/node-secret --no-sandbox [other run options]
+```
+
+The server supports HTTP/1.1 and cleartext HTTP/2. The model client uses HTTP/1.1 for non-DeepSeek HTTP URLs and HTTPS negotiation for HTTPS. The DeepSeek HTTP path retains h2c. `/stats` reports
+request, token, cache, connection and in-flight totals. The fake cache counts
+consecutive matching 64-token prefix blocks using four bytes per token; it is an
+approximation, not an implementation of DeepSeek's provider cache. Chaos
+probabilities are independent numbers from 0 to 1; `slow` delays the first
+token by one second and `tps` sets the approximate output rate. Truncated
+streams omit their final usage, so the run budget conservatively charges the
+in-flight estimate in that case.
+
+`--script rules.json` accepts an ordered JSON array. Each rule may match
+`task_id`, `turn` (starting at 1), and `last_tool_contains`; omitted fields match
+anything. The first matching rule emits either `text`, one `tool` with an
+`arguments` object, or `tool_calls` with an array of objects containing `name`
+and `arguments`. Unmatched turns use the built-in simulated Lean workflow.
+For example:
+
+```json
+[{"task_id":"example","turn":1,"tool":"bash","arguments":{"command":"cat Proof.lean"}},
+ {"last_tool_contains":"type mismatch","tool":"finish","arguments":{"status":"stuck","summary":"No proof"}}]
+```
+
+The test suite reuses this handler for a 16-lane run with chaos and tests h2c
+multiplexing over in-memory connections. The separate CLI and socket integration
+test skips when the operating system prohibits local listener binds.
+
+## Providers
+
+DeepSeek is the default. For Sail, put the API key in
+`~/.config/agentos/sail.key` and use:
+
+```sh
+agentos run --provider sail --sail-tier balanced --long-start \
+  --tasks tasks.jsonl --image image.tar.gz --out output --lanes 2 \
+  --attempts 2 --budget-usd 1 --lean-url http://127.0.0.1:18471 \
+  --node-secret-file /path/to/node-secret --no-sandbox
+```
+
+Sail Balanced costs $0.07 per million uncached input tokens, $0.005 per
+million cached input tokens, and $0.22 per million output tokens. `asap` is
+also supported; `flex` needs Responses background mode and is not supported.
+`--price UNCACHED,CACHED,OUTPUT` overrides the provider's prices per million
+for budgeting. `--first-token-timeout` and `--stream-idle-timeout` accept Go
+durations. `--long-start` defaults the first-token window to 20 minutes and
+protects it from the lane watchdog. In model review mode it also disables the
+overall review deadline; the model first-token and stream-idle timers still apply.
+
+## Model request admission
+
+For throughput-oriented `run` and `generate` workloads, use refill admission:
+`--admit-target N` limits model requests in flight across the run, and
+`--admit-low M` reopens admission when occupancy drops to M or fewer. The gate
+admits queued requests together up to N and closes when N is reached. If fewer
+requests are queued, it remains open until it reaches N. The default target 0
+disables refill; the default low mark is N-1. Set M close to N for continuous
+admission, or widen the gap to batch prefills. The lane count must exceed the
+target for refill to help. For `run`, `--max-inflight` must also be at least
+the target; its default is the lane count. Refill and pulse are alternatives.
+
+On 11/15, a synthetic agent-shaped workload (750 new prompt tokens and 312
+output tokens per turn) on 2x B300 measured 5,802 output tokens/s with mixed
+admission, 10,707 with a 1s pulse, and 12,110 with refill at target 320 / low
+256 or 13,967 at target 384 / low 320. With distinct per-session contexts,
+refill reached 12,315 tokens/s with 97% cache hits. Results depend on workload
+and hardware. Real AgentOS traffic had P/O ≈ 2.4 uncached prompt tokens per
+output token across 38.5K requests on 11/14.
+
+### Refill QoS
+
+With refill enabled, `--priority-lanes N` assigns the first N lanes (zero-based
+lanes 0 through N-1) to priority and the remaining lanes to background. The
+existing journal numbers lanes from 1, so those are journal lanes 1 through N.
+Priority requests can fill an available slot even between refills; background
+requests wait for the gate to reopen and for queued priority requests to be
+admitted. Each class is FIFO and running requests are never preempted. The
+default `--priority-lanes 0` marks all lanes priority; with fair use also off,
+the original single-class refill batching is preserved.
+
+`--priority-tok-s A` enables per-priority-lane fair use: a bucket starts with
+300×A output tokens, refills at A tokens/s, and is charged for each completed
+response, including background responses from a demoted lane. An empty bucket
+sends subsequent requests as background until its balance becomes positive;
+excess usage is carried as debt. This is a scheduling preference, not an output
+limit. Set `--engine-priority` only for a vLLM server started with
+`--scheduling-policy priority`; it sends `priority: 0` for priority requests and
+`priority: 1` for background requests. The field is omitted by default.
+
+For a simpler timer mode, `--admit-pulse 1s` to `3s` releases queued requests
+on a tick or when their combined estimated uncached prompt tokens reach
+`--admit-pulse-tokens` (default `32768`), whichever comes first. Pulse defaults
+to off and does not wait for running requests. The token threshold applies to
+pulse mode only. Tool calls and Lean checks never wait at either gate.
+
+Each `refill` journal event records `size`, `estimated_uncached_tokens`,
+`priority_count`, and `background_count`;
+`pulse` events also record `trigger` (`tick` or `tokens`). Request and reviewer
+request events include `class`, `fair_use_demoted`, `gate_wait_ms`, and
+`estimated_uncached_prompt_tokens`
+alongside actual `usage.prompt_cache_miss_tokens` for calibration. The first
+request of a conversation estimates the whole prompt, including tool definitions;
+later requests estimate appended messages at roughly one token per four JSON
+bytes. Both commands accept `--metrics-addr` on loopback and write
+`metrics-final.prom` at exit (the macOS process sandbox does not support the
+metrics listener). Metrics include `agentos_refills_total`, `agentos_refill_size`,
+`agentos_refill_estimated_tokens`, `agentos_pulses_total`, `agentos_pulse_size`,
+`agentos_pulse_estimated_tokens`, and `agentos_gate_wait_seconds`.
+
+## Run telemetry and reports
+
+An attempt that ends in an operational error is recorded in the journal. The
+command exits nonzero if a task's final outcome is an error and no attempt for
+that task was accepted. An unsolved task can still be a completed run: outcomes
+such as stuck, turn limit, budget, or peak gate are reported in the journal and
+do not by themselves make the command fail. Check the report or packets when
+accepted proofs are required.
+
+Embed the revision at build time with `-ldflags "-X main.binaryCommit=$(git rev-parse --short HEAD)"`; without it the revision is `dev`. Use `agentos report RUN_DIR` or `agentos report --json RUN_DIR` to summarize the latest run in an appended journal. The report includes per-task attempts, turns, cost, last Lean outcome and elapsed time, request cache hit percentage and connections, retry reasons, tool and Lean outcome counts, Lean timing percentiles, and the top 20 shell command words. Millisecond durations use monotonic elapsed time. Request byte counts are HTTP body bytes handed to the transport and read from responses, summed across retries, not wire-level headers or framing; connection IDs are local addresses. A missing first token is recorded as `-1` ms.
+
+An output-limited model response (`finish_reason: length`) is recorded in the transcript but discarded from the conversation, including any partial tool calls. The lane preserves its files and earlier conversation and asks for a smaller next step, at most twice per attempt; a third truncated response ends the attempt as `output_limit`. Continuations still consume the normal turns and budget. The transcript records the discarded completion and the synthetic continuation messages, so it is an audit log rather than a verbatim replay of messages sent to the provider.
+
+Every `journal.jsonl` line has `ts` (UTC RFC 3339 with milliseconds), `run` (random run ID), and `event`. API key values are excluded and redacted from journal string values. The journal contains the following event types:
+
+| Event | Fields |
+| --- | --- |
+| `run_start` | `commit`, `flags` (including key-file path, never key contents), `task_count`, `lanes`, `budget_usd` |
+| `request` | `lane`, `task`, `attempt`, `turn`, `usage` (prompt, prompt cache hit and miss, completion and reasoning tokens), `cost`, `cache_hit_share`, `first_token_ms`, `latency_ms`, `http_status`, `retry_count`, `retry_reasons`, `connection_id`, `connection_ids`, `connection_reused`, `bytes_sent`, `bytes_received`, `finish_reason`, `tool_calls`, optional `error` |
+| `tool` | `lane`, `task`, `attempt`, `turn`, `tool`, `args_bytes`, `result_bytes`, `duration_ms`, `result_class`; bash adds `commands` (literal command words) and `exit_status`; Lean adds `client_wait_ms`, `node_time_ms`, `lean_outcome`, `node_cache_hit`, `client_cache_hit`, `slot` |
+| `attempt_end` | `lane`, `task`, `attempt`, `attempts_used`, `outcome`, `failure_class`, `turns`, `usage`, `cost`, `wall_ms`, `lean_checks`, `last_lean_outcome` |
+| `task_end` | `task`, `attempts_used`, `outcome`, `failure_class`, `turns`, `usage`, `cost`, `wall_ms`, `lean_checks`, `last_lean_outcome` |
+| `peak_gate` | `state`, `lane`, `task`, `attempt`, `turn`; the current gate refuses the attempt on a hold, so it does not wait for a release |
+| `budget_gate` | `lane`, `task`, `attempt`, `turn`, `error` |
+| `error` | `lane`, `task`, `error` for a lane setup failure |
+| `run_end` | `stop_reason`, `spent`, `wall_ms` |
+
+`node --log FILE` appends a separate JSONL check log (default `WORK/node.jsonl`) containing `ts`, `sha`, `decl`, `slot`, `queue_wait_ms`, `elaboration_ms`, `axiom_check_ms`, `outcome`, `error_count`, `timeout`, `cache_hit`, and `wall_ms`. Node verdicts include these measurements and use a versioned disk-cache key. Slot 0 means no node slot was acquired, such as a cache hit. Client-side memoization is reported separately from a node cache hit. Client wait includes transport and queueing; node time excludes queueing. A task's wall time spans its first started attempt to its last finished attempt, including any gap between attempts.
+
+
+Each started attempt writes `transcripts/<task>/<attempt>.jsonl.gz`. Each JSONL record contains a `run` ID and `turn`. `message` records contain the initial system and user messages or a tool result (including its call ID); `completion` records contain the assistant message, reasoning, tool calls and arguments, usage, cost, finish reason, and any request error. The writer flushes each record and closes the gzip stream on attempt exit. Reusing an output directory appends a gzip member, so filter by run ID when reading an attempt from multiple runs. Transcripts contain the full conversation and tool output; protect them accordingly.
+
+In task attempts, `lean_check [path]` in the virtual shell uses the same validation, cache and node as the Lean tool. In standalone `agentos shell` there is no task to check. `find -print0`, `xargs -0` and `xargs -I{}` support paths containing whitespace; Python and Perl are unavailable.
+
+`agentos run --search-tool` opt-in adds `lean_search` to the lane's tools and
+prompt. To query, edit the assigned proof with `exact?` or `apply?` at the
+current goal, then call `lean_search` (optionally specifying the assigned
+path). It runs the submitted prefix and proof in the node's existing jail with
+the node secret, a 30-second execution deadline after acquiring a slot, and a
+32 KiB Lean output cap. The client also applies `--lean-timeout` to the whole
+request including the slot wait. Diagnostics include suggestions and other errors; an output-limit
+or timeout error means no complete result was obtained. The search does not
+accept or change a proof: replace the tactic with a usable suggestion and call
+`lean_check`, which still performs the normal proof and axiom checks. The proof
+must satisfy the normal filter, so placeholders such as `sorry` are rejected.
+The run journal records `search_tool` and tool timing; it defaults to false.
+Deploy a node built from this revision before enabling the flag. The opt-in
+real-node test can be run with `AGENTOS_REAL_NODE_URL` and
+`AGENTOS_REAL_NODE_SECRET_FILE` set to the tunneled node URL and local secret
+file path; without both it prints a skip reason. It makes a read-only search
+request to that node, not a model API request.
+
+## Rented box
+
+The rented host serves only vLLM. Run the AgentOS client at home (Mac or
+forge2), and run the Lean node at home on Linux, using its normal TCP listener
+and secret. If the node is on forge2 and the client is on the Mac, establish
+its usual separate Lean tunnel. On Linux the client requires `--no-sandbox`
+and a separately isolated, trusted environment, as described in SECURITY.md.
+Establish the vLLM tunnel outside AgentOS using
+Vast's SSH proxy, with the proxy's actual host, port and identity options:
+
+```sh
+ssh -N -L 127.0.0.1:8000:127.0.0.1:8000 <vast-ssh-proxy-host>
+agentos run --tasks /path/to/tasks.jsonl --image /path/to/image.tar.gz \
+  --out /path/to/output --lanes 128 --max-inflight 64 \
+  --budget-usd 50 --box-usd-per-hour 17.588 --base-url http://127.0.0.1:8000/v1 \
+  --model deepseek-flash --lean-url http://127.0.0.1:18471 \
+  --node-secret-file /path/to/node-secret
+agentos report /path/to/output
+```
+
+The box cap starts at run initialization and stops starting model requests,
+including retries, once elapsed time multiplied by the hourly rate reaches the
+budget. Requests already in flight may complete after the cap, so the final
+amount may exceed it. This is run-time accounting, not the cloud provider's
+actual rental invoice; boot, other phases and post-run rental time are outside
+the run. The status and report include box cost and DeepSeek off-peak equivalent
+for returned usage. If a stream omits usage, the equivalent excludes unknown
+tokens. Enable vLLM `--enable-prompt-tokens-details` for cached-token pricing;
+if the field is absent, all reported prompt tokens are priced as uncached.
+`--max-inflight` limits model requests independently of lanes and sizes the
+HTTP/1.1 connection pool. The client reuses idle connections; the server or SSH
+tunnel can close them, in which case the next request reconnects. `--first-token-timeout` (default 10m) bounds the wait for the first model
+token, including prefill; `--stream-idle-timeout` (default 2m) bounds inactivity
+once streaming begins. Both accept Go durations and must be positive. The run
+context can also cancel requests. Non-DeepSeek endpoints skip the peak gate
+and need no key unless an explicit `--key-file` is supplied.
+
+The measured run 2–4 averages of 161–233 KB per request imply 1.288–1.864,
+3.864–5.592, and 7.084–10.252 Mbps of upstream payload at 1, 3, and 5.5
+turns/s respectively. The corresponding p90 range of 293–436 KB implies
+2.344–3.488, 7.032–10.464, and 12.892–19.184 Mbps. These use decimal KB and
+exclude protocol overhead, retransmissions, and bursts.
+
+The source checkout's run2 and run3 journals contain 337 successful non-retry
+requests with 60,000–74,000 reported prompt tokens: mean 67,152 tokens and
+219,948 JSON body bytes per turn. At 1, 3 and 5.5 turns/s this is respectively
+1.76, 5.28 and 9.68 Mbps of payload upload, excluding SSH/TCP overhead,
+retransmissions and bursts. The measured turns average 42.8 within longer
+sessions, not 14; the mean is conditional on context size and is not a measured
+14-turn session. At the same average, 14 calls resend about 3.08 MB. Upload
+capacity can therefore bind; allow headroom and measure on the actual path.
+
+Reconstructing those histories from their redacted transcripts gave 219,125
+bytes before compression and 59,580 bytes with gzip level 6, about 73% smaller;
+the reconstruction omits tool-schema bytes (about 824 bytes of mean difference
+from the recorded body) and is indicative, not a wire capture. The pinned
+vLLM chat route takes a FastAPI request model
+(`runs/ref/vllm/entrypoints/openai/chat_completion/api_router.py:43`), and its
+registered default middleware does not decompress request bodies
+(`runs/ref/vllm/entrypoints/serve/middleware/register.py:19`); no gzip request
+support was found in these entrypoints. Do not send `Content-Encoding: gzip`
+to this server without adding and testing a decompression layer. Optional custom
+middleware may change that; this conclusion is from source inspection, not a
+live vLLM test.
+
+The pinned vLLM server uses uvicorn and configures its h11 limits in
+`runs/ref/vllm/entrypoints/launchers/launcher.py:177` and `:211`; the chat
+request exposes `chat_template_kwargs` in
+`runs/ref/vllm/entrypoints/openai/chat_completion/protocol.py:381`, and the
+streaming delta uses `reasoning` at
+`runs/ref/vllm/entrypoints/generate/base/protocol.py:356`, and final usage attaches cached prompt details at
+`runs/ref/vllm/entrypoints/openai/chat_completion/serving.py:887` (constructed
+at `:96`).
+
+### Model review and subsequent Lean checks
+
+`run --check-mode review --review-effort low --review-max-tokens 16384 --review-max-turns 8` substitutes a separate model review for each `lean_check`. The same tasks and image work in the default `--check-mode lean`. Review mode needs no node secret or Lean connection; `--search-tool` and `--lean-ssh` cannot be used in this mode. Reviewer tools are read-only `grep`, `cat`, and `ls` on the lane's virtual world. The response is explicitly labeled **Model review (not Lean)**; a model verdict is never a Lean acceptance.
+
+A Lean-mode lane calls `finish` after a successful final `lean_check`; its summary is saved in the accepted packet metadata. A checked proof without a final submission does not create a packet. The same summary is carried through review-mode final candidates to their accepted packets.
+
+Each reviewed file is retained under `candidates/TASK/SHA.lean` with a JSON sidecar recording lane, attempt, turn, reviewer verdict, and final-submission occurrences. Final submissions also appear under `unchecked/`, without a Lean acceptance. Use a fresh output directory for each review run and preserve it until checking is complete. Run the checker on the home machine with the node tunnel already established:
+
+```
+agentos check-candidates --run RUN_DIR --lean-url http://127.0.0.1:18471 --node-secret-file SECRET_FILE --slots NODE_SLOTS
+agentos report RUN_DIR
+```
+
+The checker defaults to one concurrent request; set `--slots` no higher than the node's configured slot count. It checks distinct file/declaration pairs in final-submission, likely-ok, then remaining order, saves definitive results for resumption, retries infrastructure failures on the next invocation, and creates ordinary accepted packets only after Lean accepts. Its confusion table counts each distinct file/declaration once, using its highest-priority occurrence when shared. Pending means no definitive Lean verdict. Run it again after an interrupted or failed check.
+
+`report` displays accepted per dollar, accepted per session (a started attempt), and total model tokens per accepted task. It includes reviewer requests and separately reports their tokens and DeepSeek-equivalent cost. In review mode accepted counts remain zero until `check-candidates` writes Lean-accepted packets. Compare reports from runs using the same tasks and budget assumptions; tokens per accept is unavailable until at least one task is accepted.
+
+### Local vLLM fixture and draining
+
+`agentos fakevllm --listen 127.0.0.1:18480` serves a local HTTP/1.1
+vLLM-shaped streaming fixture. It requires no API key. Use `--script` for the
+same JSON rules as `fakeapi`. `--first-token`, `--jitter`,
+`--tokens-per-second`, `--rate-5xx`, `--disconnect-rate`, `--stall-rate`,
+`--stall-duration`, `--slow-first-token-rate`, `--slow-first-token-duration`,
+and `--refuse-for` configure simulated latency and failures. The fixture is
+unauthenticated: bind it only on a trusted loopback interface. Its bounded
+synthetic prefix cache is not a simulation of vLLM's eviction algorithm.
+
+For `run`, SIGUSR1 or creating `--drain-file PATH` stops admission of new
+attempts while existing attempts continue. A drain is journaled. On macOS
+with the process sandbox, place the drain file inside the output directory so
+the sandbox can see it. `--stall-timeout` defaults to 10 minutes; a lane
+without model-stream bytes or completed tools for that interval is canceled
+and recorded as `stall`. The watchdog pauses while a Lean check or model review
+is in progress. `--lean-timeout` (default 30m) bounds each check or review,
+including node queueing. A timed-out check returns a tool error so the model
+can retry; parent cancellation still stops the attempt. Cancellation is cooperative and cannot guarantee
+termination of a tool that ignores its context.
+
+These controls do not yet provide crash resume, outage-aware backoff, health
+classification, or proof of 256-lane reliability. A drained run cannot yet be
+resumed. Do not rely on them for the H200 rental without completing those
+features and the required fault-injection soak.
+
+### Offline soak and HTTP reconciliation
+
+`agentos run` prints a reconciliation at exit; `agentos report RUN` and
+`agentos report --json RUN` reproduce it. The journal has an `http_attempt_start` and a terminal
+`http_attempt` event sharing an ID for each model HTTP try, including reviewer
+tries. Terminal outcomes are `ok`, an error class, or `unknown_crash` when a
+later resume finds an unmatched start. While a run is active, the report shows
+pending HTTP and task attempts separately. Request totals count completed
+aggregate `request` and `reviewer_request` events; a crash can interrupt one
+before its aggregate is written. Upload bytes count body bytes read by the
+HTTP transport, not protocol overhead or confirmed network delivery. An
+interrupted upload has unknown bytes.
+
+Run `./soak.sh --selftest` offline for the single-lane, socket-free kill/resume
+and verifier checks. On the isolated Linux forge host, run `./soak.sh --quick`
+for three minutes or `./soak.sh` for twenty minutes. Both create an artifact
+directory, run a loopback fake with injected faults, and print per-minute
+measurements and independent PASS/FAIL criteria. The default maximum client RSS
+is 2097152 KiB; override it with `SOAK_RSS_BOUND_KIB`. `SOAK_DIR` and
+`SOAK_PORT` choose the artifact directory and loopback port. The test uses
+`--no-sandbox` and only its generated trusted fixture; see SECURITY.md.
+### Generating roadmap problems
+
+`agentos generate` reads roadmap items from JSONL and runs one model lane per
+item. Lanes can use the virtual shell, `lean_elab`, and `submit_problem`. The
+model request retries connection failures, interrupted streams, timeouts, and
+HTTP 502/503/504 with capped exponential backoff for 20 minutes by default.
+Set `--model-retry-max` to a positive Go duration to change the per-request
+retry window. If it expires, generation stops with the active item marked
+`model_unavailable` and pending items canceled; use a fresh output directory
+and select the remaining items to restart. Refusals and invalid output retain
+their existing handling.
+The node's authenticated `/elab` endpoint elaborates statements without an axiom
+check. Submission checks the file and rejects unused-variable warnings, duplicate names
+and normalized signatures, and proofs closed by `exact?`, `simp`, `aesop`,
+`nlinarith`, `rfl`, or `decide`. A single lemma suggested by `exact?` is reported as a restatement when it is
+qualified or found in the image index; complex suggestion terms are reported as
+`trivial: exact?`. `--lean-timeout` (default 30m) bounds each elaboration
+and tactic probe, including node queueing and the axiom check. The node has no
+per-request execution timeout option, so this deadline also includes queueing;
+a timeout or node failure returns a tool error so the model can retry.
+The node's `target_module`, when supplied, is a dotted Lean module name; otherwise
+`lean_home` is a project-relative Lean file path. Submissions must be in that
+file's parent directory or a subdirectory; sibling files are allowed. Declarations
+may use any namespace or be at the root, but `AgentOS` and `Sketch*` path and
+namespace components are forbidden. For legacy items `lean_home` is used when supplied. Lean may suppress
+unused-variable warnings for a `sorry` body, so this lint check does not prove
+that every hypothesis is necessary. Legacy
+items without `lean_home` derive the area from a `TauCetiRoadmap/` or `TauCeti/`
+file path. If no area can be inferred, submission is rejected until the item
+supplies `lean_home`. These textual checks are
+conservative approximations, not a Lean parser or a semantic equivalence test.
+
+Pass `--dedupe-file ACCEPTED.jsonl` to exclude previously accepted statements. Each nonempty JSONL row must contain an inline Lean `file` and its target `decl`, or a complete declaration including its proof in `statement`; invalid rows fail the run. The task row also contains a SHA-256 `statement_hash`. Duplicate admission is serialized across lanes. Hashing ignores whitespace and normalizes explicit named declaration binders, but is a lexical approximation: it does not normalize binders nested in propositions or infer surrounding Lean context. It can miss equivalent statements and requires review.
+
+Pass the same connection and sandbox options as `run`, replacing `--tasks`
+with `--items`. Use a fresh output directory: generation creates
+`tasks-gen.jsonl` exclusively so an existing task list is not silently
+replaced. `problems/<item>/` contains the submitted Lean files; `status.json`
+and `journal.jsonl` record counts, costs, checks and rejection reasons.
+
+The generator detects repeated rejected submissions per item. Consecutive
+submissions in the same rejection class produce an escalation on the third
+and end the item as `stuck_rejection` on the fifth; an accepted submission or
+a different class resets the streak. Other tool calls do not reset it. Set
+`--rejection-warn` and `--rejection-stop` to change these thresholds (defaults
+3 and 5). The model may call `give_up` when it cannot resolve the rejection.
+Every rejected `submit_problem` tool event records its submitted path,
+declaration and observed namespace, each truncated to 300 bytes, and a
+`stuck_rejection` event records the class, count and last message. Run mode
+uses the same flags for repeated identical deterministic file/edit/check
+interface errors within an attempt; changing Lean proof diagnostics are not
+counted as identical interface errors.
+
+By default the yield guard stops admitting new items after both 20 submits
+and $0.50 spent, if the rolling cost per accepted problem exceeds $0.05 or
+acceptance is below 15%. Already admitted items continue. The guard reports
+its window and leading rejection classes to stderr and a `yield_guard` journal
+event, and the command exits nonzero. Use `--yield-guard=false` to disable it;
+`--yield-warmup-submits`, `--yield-warmup-usd`, `--yield-window` (default 100
+submits), `--max-usd-per-problem`, and `--min-accept-rate` tune it. Window cost
+is total model spending since the submit immediately preceding the window,
+including spending incurred after the latest submit; overlapping lanes share
+that cost. Zero accepted problems is a failed yield, with a null cost per
+problem in the journal.
+
+`--canary N` (default 0, disabled) runs only the first N input items and waits
+for them all to finish before evaluating the same rolling thresholds, without
+the warmup. A failing canary exits nonzero without admitting the rest; a passing
+one continues. Its report is written to stderr and a `canary` journal event.
+The canary still evaluates when `--yield-guard=false`; skipped input rows count
+toward N, and a canary with no accepted problems fails.
+
+`--items` also auto-detects merged roadmap node rows. Each lane processes the
+node's `problems` in order, using zero-based `sketch_index` values; it may
+submit additional helpers (whose task rows have a null index). A sketch must
+be submitted or explicitly skipped with a reason before the lane can finish.
+The journal records `skipped_sketch` and reports unfinished sketches as
+`unprocessed_sketch` if a lane stops. Nodes with status `done`,
+`claimed_other`, or `embargoed` are skipped with a journal reason. Node task
+paths are under the parent directory of `target_module` (or `lean_home`), and files are saved under
+`problems/<node_id>/<module path>/`. Node task rows include `node_id`,
+`source`, `roadmap_ref`, `sketch_index`, model-supplied `difficulty` (`easy`,
+`medium`, or `hard`), and zero-based `ladder_position`. The prompt requests a
+main theorem and 2–4 substantive supporting lemmas with intended proof
+dependencies documented in their docstrings. These dependencies, the number of
+helpers, and the difficulty are not verified; generated files remain independent. The image supplies the only allowed imports, so generated
+unproved files cannot be imported into later problems. Each accepted file is
+still an unproved statement, and whether it faithfully captures its sketch
+requires human review. A lane
+can reach its turn or budget limit before covering its input; the runtime
+cannot guarantee that a problem takes fewer than 100 turns to prove. Inspect
+the outputs before using them.
+
+For example, with `ITEMS`, `IMAGE` and `NODE_SECRET_FILE` set to local files,
+and the node reachable at the default loopback URL:
+
+```sh
+head -n 20 "$ITEMS" > /tmp/agentos-pilot-items.jsonl
+./agentos generate --items /tmp/agentos-pilot-items.jsonl --image "$IMAGE" \
+  --out runs/generate-pilot --lanes 8 --budget-usd 1 --model deepseek-flash \
+  --effort low --max-turns 100 --node-secret-file "$NODE_SECRET_FILE"
+```
