@@ -501,7 +501,7 @@ func (g *generator) callElab(ctx context.Context, text, decl string) (elabResult
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := g.run.doNodeRequest(client, req)
 	if err != nil {
 		return out, err
 	}
@@ -552,6 +552,7 @@ func (g *generator) submit(ctx context.Context, item roadmapItem, file, text, de
 	}
 	elab, err := g.callElab(ctx, text, decl)
 	if err != nil {
+		markNodeBusyFailure(ctx, err)
 		return "tool error: statement elaboration failed; retry submit_problem: " + err.Error()
 	}
 	if elab.Outcome != "sorry_only" {
@@ -568,6 +569,7 @@ func (g *generator) submit(ctx context.Context, item roadmapItem, file, text, de
 		probe := text[:sep] + " by " + tactic + "\n"
 		result, e := g.run.check(ctx, probe, decl)
 		if e != nil {
+			markNodeBusyFailure(ctx, e)
 			return "tool error: triviality probe failed; retry submit_problem: " + tactic + ": " + e.Error()
 		}
 		if result.Outcome == "infra_error" || result.Timeout {
@@ -651,7 +653,9 @@ func (g *generator) submit(ctx context.Context, item roadmapItem, file, text, de
 
 func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel context.CancelCauseFunc) {
 	ctx = context.WithValue(ctx, laneContextKey{}, lane)
+	ctx = newRequestChain(ctx)
 	r := g.run
+	defer r.closePlanChain(lane, item.ID, 1)
 	fs := NewFS(r.world)
 	if allowedHome(item) != "" {
 		// Generated items have no skeleton file to create this directory.
@@ -711,7 +715,7 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 			}
 		}
 		estimateBody := any(body)
-		if r.client.plan != nil {
+		if r.client.plan != nil || r.opts.provider == "sail" && r.opts.sailTier == "flex" {
 			estimateBody = planEstimateBody(body)
 		}
 		raw, _ := json.Marshal(estimateBody)
@@ -725,20 +729,21 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 			r.log(map[string]any{"event": "budget_gate", "lane": lane, "task": item.ID, "turn": turn})
 			return
 		}
-		comp, admission, err := r.modelRequestTracked(ctx, body, &promptEstimate)
+		comp, admission, err := r.modelRequestTracked(r.observeHTTP(r.planChainContext(ctx, lane, item.ID, 1), lane, item.ID, 1, turn, 0), body, &promptEstimate)
 		cost := r.opts.prices().cost(comp.Usage, peak)
 		if err != nil && comp.Streamed && comp.Usage == (Usage{}) {
 			cost = estimate
 		}
 		r.settle(estimate, comp.Usage, cost)
 		g.checkYield(false, "yield_guard")
-		entry := map[string]any{"event": "request", "provider": r.opts.provider, "tier": r.opts.sailTier, "lane": lane, "task": item.ID, "turn": turn, "usage": comp.Usage, "cost": cost, "latency_ms": comp.TotalMS, "finish_reason": comp.Finish, "retry_count": comp.RetryCount, "retry_reasons": comp.RetryReasons}
+		entry := map[string]any{"event": "request", "provider": r.opts.provider, "lane": lane, "task": item.ID, "turn": turn, "usage": comp.Usage, "cost": cost, "latency_ms": comp.TotalMS, "finish_reason": comp.Finish, "retry_count": comp.RetryCount, "retry_reasons": comp.RetryReasons}
 		admission.addTo(entry)
+		if r.opts.provider == "sail" {
+			entry["tier"] = r.opts.sailTier
+			addFlexJournal(entry, comp)
+		}
 		if r.client.plan != nil {
-			entry["api_equivalent_usd"] = cost
-			if comp.PlanIncludeDropped {
-				r.log(map[string]any{"event": "plan_include_dropped", "lane": lane, "task": item.ID, "turn": turn})
-			}
+			r.addPlanJournal(entry, comp, lane, item.ID, turn)
 		}
 		if err != nil {
 			entry["error"] = err.Error()
@@ -793,6 +798,7 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 			}
 			result := ""
 			done := false
+			busyFailure := false
 			if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil {
 				result = "invalid tool arguments"
 			} else {
@@ -853,7 +859,8 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 						}
 						break
 					}
-					result = g.submit(ctx, item, p, value, args.Decl, checked[digest(value+"\x00"+args.Decl)], args.SketchIndex, args.Difficulty, args.LadderPosition)
+					submitCtx := context.WithValue(ctx, nodeBusyFailureKey{}, &busyFailure)
+					result = g.submit(submitCtx, item, p, value, args.Decl, checked[digest(value+"\x00"+args.Decl)], args.SketchIndex, args.Difficulty, args.LadderPosition)
 					if result == "accepted" && args.SketchIndex != nil {
 						nextSketch++
 					}
@@ -888,7 +895,7 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 			if call.Function.Name == "submit_problem" {
 				accepted := result == "accepted"
 				class := ""
-				if !accepted {
+				if !accepted && !busyFailure {
 					class = rejectionClass(result)
 					entry["submitted_path"] = truncateBytes(args.Path)
 					entry["declaration"] = truncateBytes(args.Decl)
@@ -899,7 +906,10 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 					entry["namespace"] = truncateBytes(ns)
 					entry["rejection_class"] = class
 				}
-				n := streak.record(class)
+				n := 0
+				if !busyFailure {
+					n = streak.record(class)
+				}
 				if n > 0 && r.opts.rejectionWarn > 0 && n == r.opts.rejectionWarn {
 					result += fmt.Sprintf("\n%d identical %s rejections in a row: %s; correct the error and resubmit or call give_up.", n, class, areaInstructions(item))
 				}
@@ -909,7 +919,7 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 				}
 				entry["result"] = result
 				entry["result_bytes"] = len(result)
-				if g.yield != nil {
+				if g.yield != nil && !busyFailure {
 					r.mu.Lock()
 					spent := r.spent
 					r.mu.Unlock()
@@ -1016,6 +1026,9 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	if o.provider == "" {
 		o.provider = "deepseek"
 	}
+	if o.provider == "openai-plan" && o.effort == "" {
+		o.effort = "low"
+	}
 	if o.sailTier == "" {
 		o.sailTier = "balanced"
 	}
@@ -1037,7 +1050,7 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	if o.tasks == "" || o.image == "" || o.out == "" || o.lanes < 1 || o.maxTurns < 1 || o.maxTokens < 1 || o.budget <= 0 {
 		return fmt.Errorf("generate requires items, image, out, positive lanes, turns, tokens and budget")
 	}
-	if o.effort != "" && o.effort != "low" && o.effort != "high" && o.effort != "max" {
+	if !validReasoningEffort(o.provider, o.effort) {
 		return fmt.Errorf("invalid reasoning effort")
 	}
 	items, err := readItems(o.tasks)
@@ -1138,6 +1151,9 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	if err := r.client.configurePlan(o); err != nil {
 		return err
 	}
+	if r.client.plan != nil {
+		r.client.plan.recovery = newPlanRecovery(o.lanes, r.log)
+	}
 	if r.metrics != nil {
 		instrumentConnections(r.client.client, r.metrics)
 	}
@@ -1147,7 +1163,7 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	}
 	g.indexWorld(world)
 	g.yield = newYieldMonitor(o)
-	startEvent := map[string]any{"event": "run_start", "mode": "generate", "flags": map[string]any{"provider": o.provider, "sail_tier": o.sailTier, "price": o.price, "long_start": o.longStart, "first_token_timeout": o.firstTokenTimeout.String(), "stream_idle_timeout": o.streamIdleTimeout.String()}, "commit": binaryCommit, "lean_timeout": o.leanTimeout.String(), "task_count": len(items), "lanes": o.lanes, "budget_usd": o.budget, "rejection_warn": o.rejectionWarn, "rejection_stop": o.rejectionStop, "yield_guard": o.yieldGuard, "yield_warmup_submits": o.yieldWarmupSubmits, "yield_warmup_usd": o.yieldWarmupUSD, "yield_window": o.yieldWindow, "max_usd_per_problem": o.maxUSDPerProblem, "min_accept_rate": o.minAcceptRate, "canary": o.canary}
+	startEvent := map[string]any{"event": "run_start", "mode": "generate", "flags": map[string]any{"provider": o.provider, "plan_transport": o.planTransport, "sail_tier": o.sailTier, "price": o.price, "long_start": o.longStart, "effort": o.effort, "first_token_timeout": o.firstTokenTimeout.String(), "first_token_timeout_followup": o.followupTokenTimeout.String(), "stream_idle_timeout": o.streamIdleTimeout.String()}, "commit": binaryCommit, "lean_timeout": o.leanTimeout.String(), "task_count": len(items), "lanes": o.lanes, "budget_usd": o.budget, "rejection_warn": o.rejectionWarn, "rejection_stop": o.rejectionStop, "yield_guard": o.yieldGuard, "yield_warmup_submits": o.yieldWarmupSubmits, "yield_warmup_usd": o.yieldWarmupUSD, "yield_window": o.yieldWindow, "max_usd_per_problem": o.maxUSDPerProblem, "min_accept_rate": o.minAcceptRate, "canary": o.canary}
 	if o.admitPulse > 0 {
 		startEvent["admit_pulse"], startEvent["admit_pulse_tokens"] = o.admitPulse.String(), o.admitPulseTokens
 	}
@@ -1194,6 +1210,12 @@ func generateCommand(ctx context.Context, o runOptions) error {
 			go func(lane int) {
 				defer wg.Done()
 				for item := range jobs {
+					if r.client.plan != nil {
+						if err := r.client.plan.recovery.wait(ctx); err != nil {
+							markPending(item, "error")
+							continue
+						}
+					}
 					if r.client.plan != nil && r.client.plan.isLimited() {
 						markPending(item, "plan_limit")
 						continue
@@ -1252,6 +1274,10 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	<-statusDone
 	g.status(len(items))
 	end := map[string]any{"event": "run_end", "spent": r.spent}
+	r.addNodeBusyCounters(end)
+	if r.client.plan != nil {
+		r.client.plan.recovery.addCounters(end)
+	}
 	if r.client.plan != nil && r.client.plan.isLimited() {
 		end["stop_reason"] = "plan_limit"
 		end["api_equivalent_usd"] = r.spent
@@ -1259,6 +1285,11 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	r.log(end)
 	if err := ctx.Err(); err != nil {
 		return context.Cause(ctx)
+	}
+	if r.client.plan != nil {
+		if err := r.client.plan.recovery.failure(); err != nil {
+			return err
+		}
 	}
 	if !g.yield.admitted() {
 		return fmt.Errorf("generation stopped by yield guard or canary; see journal.jsonl")
@@ -1274,6 +1305,7 @@ func parseGenerate(args []string) error {
 	f := flag.NewFlagSet("generate", flag.ContinueOnError)
 	var o runOptions
 	o.command = "generate"
+	printSpec := f.Bool("print-spec", false, "print equivalent JSON spec")
 	sandbox := f.Bool("sandbox", true, "require process sandbox")
 	noSandbox := f.Bool("no-sandbox", false, "explicitly run without process isolation")
 	f.StringVar(&o.tasks, "items", "", "JSONL roadmap items")
@@ -1308,6 +1340,7 @@ func parseGenerate(args []string) error {
 	f.StringVar(&o.baseURL, "base-url", "https://api.deepseek.com", "model API URL")
 	providerFlags(f, &o)
 	f.DurationVar(&o.firstTokenTimeout, "first-token-timeout", 10*time.Minute, "maximum wait for first model token")
+	f.DurationVar(&o.followupTokenTimeout, "first-token-timeout-followup", 3*time.Minute, "maximum wait for first token on later requests with --long-start")
 	f.DurationVar(&o.streamIdleTimeout, "stream-idle-timeout", 2*time.Minute, "maximum idle time after first model token")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -1315,7 +1348,7 @@ func parseGenerate(args []string) error {
 	if err := configureProvider(f, &o); err != nil {
 		return err
 	}
-	if o.firstTokenTimeout <= 0 || o.streamIdleTimeout <= 0 {
+	if o.firstTokenTimeout <= 0 || o.followupTokenTimeout <= 0 || o.streamIdleTimeout <= 0 {
 		return fmt.Errorf("timeouts must be positive")
 	}
 	var pulseTokensExplicit bool
@@ -1350,11 +1383,12 @@ func parseGenerate(args []string) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if !*noSandbox {
-		return sandboxRun(ctx, o, args)
-	}
-	if err := sandboxClients(&o); err != nil {
+	compiled, err := compileLegacySpec(o, f)
+	if err != nil {
 		return err
 	}
-	return generateCommand(ctx, o)
+	if *printSpec {
+		return printRunSpec(os.Stdout, compiled)
+	}
+	return runCompiledLegacy(ctx, compiled, o, *noSandbox, args)
 }

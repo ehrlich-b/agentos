@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "name": "tauceti-prove",
+  "world": {"image": "image.tar.gz", "access": "overlay"},
+  "tasks": {"file": "tasks.jsonl", "profile": "lean_proof", "attempts": 2},
+  "verifiers": [{"name": "lean", "type": "lean", "url": "http://127.0.0.1:18471", "secret_file": "~/.config/agentos/node.secret", "when": "inline", "authority": "gate", "on_reject": "feedback"}],
+  "backends": [{"name": "deepseek", "provider": "deepseek", "model": "deepseek-flash", "auth": {"type": "key_file", "path": "~/.config/agentos/deepseek.key"}, "billing": "metered", "budget_usd": 1, "max_sessions": 2, "max_inflight": 2}],
+  "pool": {"affinity": "attempt"},
+  "policy": {"canary": {"tasks_per_backend": 4, "min_accept_rate": 0.25}}
+}

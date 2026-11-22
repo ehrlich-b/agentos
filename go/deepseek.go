@@ -124,21 +124,28 @@ type Message struct {
 	planItems  []json.RawMessage
 }
 type completion struct {
-	Message            Message
-	Usage              Usage
-	Finish             string
-	Streamed           bool
-	PlanIncludeDropped bool
-	HTTPStatus         int      `json:"http_status"`
-	RetryReasons       []string `json:"retry_reasons"`
-	RetryCount         int      `json:"retry_count"`
-	ConnectionID       string   `json:"connection_id"`
-	ConnectionIDs      []string `json:"connection_ids"`
-	ConnectionReused   bool     `json:"connection_reused"`
-	BytesSent          int64    `json:"bytes_sent"`
-	BytesReceived      int64    `json:"bytes_received"`
-	FirstTokenMS       int64    `json:"first_token_ms"`
-	TotalMS            int64    `json:"total_ms"`
+	retryUsage          Usage
+	retryCost           float64
+	FlexAttempts        []flexAttempt `json:"flex_attempts,omitempty"`
+	Message             Message
+	Usage               Usage
+	Finish              string
+	Streamed            bool
+	PlanIncludeDropped  bool
+	PlanCacheKeyDropped bool
+	PlanTransport       string
+	PlanPreviousUsed    bool
+	PlanDiagnostics     []planDiagnostic
+	HTTPStatus          int      `json:"http_status"`
+	RetryReasons        []string `json:"retry_reasons"`
+	RetryCount          int      `json:"retry_count"`
+	ConnectionID        string   `json:"connection_id"`
+	ConnectionIDs       []string `json:"connection_ids"`
+	ConnectionReused    bool     `json:"connection_reused"`
+	BytesSent           int64    `json:"bytes_sent"`
+	BytesReceived       int64    `json:"bytes_received"`
+	FirstTokenMS        int64    `json:"first_token_ms"`
+	TotalMS             int64    `json:"total_ms"`
 }
 
 func parseSSE(r io.Reader) (completion, error) { return parseSSEWithToken(r, nil) }
@@ -242,17 +249,20 @@ func parseSSEWithToken(r io.Reader, token func()) (completion, error) {
 }
 
 type modelClient struct {
-	client                               *http.Client
-	health                               *healthTracker
-	base, key                            string
-	mu                                   sync.Mutex
-	connections                          map[net.Conn]bool
-	metrics                              *metricsRegistry
-	firstTokenTimeout, streamIdleTimeout time.Duration
-	provider, sailTier                   string
-	longStart                            bool
-	modelRetryMax                        time.Duration // generate only; zero keeps run behavior
-	plan                                 *planResponseClient
+	backendRetries                                             int
+	headers                                                    http.Header
+	client                                                     *http.Client
+	health                                                     *healthTracker
+	base, key                                                  string
+	mu                                                         sync.Mutex
+	connections                                                map[net.Conn]bool
+	metrics                                                    *metricsRegistry
+	firstTokenTimeout, followupTokenTimeout, streamIdleTimeout time.Duration
+	provider, sailTier                                         string
+	longStart                                                  bool
+	modelRetryMax                                              time.Duration // generate only; zero keeps run behavior
+	plan                                                       *planResponseClient
+	flexTiming                                                 *flexTimings
 }
 
 func newModelClient(base, key string, limits ...int) *modelClient {
@@ -350,6 +360,9 @@ func retryAfter(value string, now time.Time) time.Duration {
 	return d
 }
 func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() bool) (out completion, err error) {
+	if c.provider == "sail" && c.sailTier == "flex" {
+		return c.flexRequest(ctx, body, canRetry...)
+	}
 	if c.plan != nil {
 		return c.planRequest(ctx, body, canRetry...)
 	}
@@ -370,9 +383,16 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 	var outageStart time.Time
 	var requestedDelay time.Duration
 	var doubleBillPending bool
+	firstTokenTimeout, followup := c.firstTokenWindow(ctx)
+	followupTimeoutRetried := false
 	// Generation holds the current item for transport failures until this window
 	// expires. Other error classes retain the existing request retry policy.
 	retryOutage := func(e error, reason string) (bool, error) {
+		if c.backendRetries > 0 {
+			last = e
+			out.RetryReasons = append(out.RetryReasons, reason)
+			return true, nil
+		}
 		if c.modelRetryMax <= 0 {
 			return false, nil
 		}
@@ -387,7 +407,13 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 		return true, nil
 	}
 	for attempt := 0; ; attempt++ {
+		if c.backendRetries > 0 && attempt >= c.backendRetries {
+			return out, fmt.Errorf("%w: %v", errBackendUnavailable, last)
+		}
 		if attempt > 0 {
+			if err := chargeModelRetry(ctx, &out); err != nil {
+				return out, err
+			}
 			down := c.health != nil && c.health.status(time.Now()).State == "down"
 			var delay time.Duration
 			if down || attempt > 4 {
@@ -444,8 +470,8 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 		var timerMu sync.Mutex
 		streaming := false
 		var timer *time.Timer
-		if c.firstTokenTimeout > 0 {
-			timer = time.AfterFunc(c.firstTokenTimeout, func() { cancel(errors.New("first-token timeout")) })
+		if firstTokenTimeout > 0 {
+			timer = time.AfterFunc(firstTokenTimeout, func() { cancel(errors.New("first-token timeout")) })
 		}
 		stopTimer := func() {
 			releaseFirst()
@@ -479,19 +505,26 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 				timer = nil
 			}
 		}
+		var traceMu sync.Mutex
+		var connectionID string
+		var connectionIDs []string
+		var connectionReused bool
 		trace := &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) {
 			c.mu.Lock()
 			c.connections[i.Conn] = true
 			c.mu.Unlock()
-			out.ConnectionID = i.Conn.LocalAddr().String()
-			out.ConnectionIDs = append(out.ConnectionIDs, out.ConnectionID)
-			out.ConnectionReused = i.Reused
+			traceMu.Lock()
+			connectionID = i.Conn.LocalAddr().String()
+			connectionIDs = append(connectionIDs, connectionID)
+			connectionReused = i.Reused
+			traceMu.Unlock()
 		}}
 		req, e := http.NewRequestWithContext(httptrace.WithClientTrace(attemptCtx, trace), "POST", c.base+"/chat/completions", bytes.NewReader(raw))
 		if e != nil {
 			stopTimer()
 			return out, e
 		}
+		addModelHeaders(req, c.headers)
 		if c.key != "" {
 			req.Header.Set("Authorization", "Bearer "+c.key)
 		}
@@ -521,7 +554,12 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 			}
 			return nil
 		}
-		resp, e := c.client.Do(req)
+		resp, e := doRequest(c.client, req)
+		traceMu.Lock()
+		out.ConnectionID = connectionID
+		out.ConnectionIDs = append(out.ConnectionIDs, connectionIDs...)
+		out.ConnectionReused = connectionReused
+		traceMu.Unlock()
 		if e != nil {
 			cause := context.Cause(attemptCtx)
 			class := "network"
@@ -537,6 +575,15 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 				return out, journalErr
 			}
 			if cause != nil {
+				if ctx.Err() == nil && followup && cause.Error() == "first-token timeout" {
+					if followupTimeoutRetried {
+						return out, cause
+					}
+					followupTimeoutRetried = true
+					doubleBillPending = true
+					out.RetryReasons = append(out.RetryReasons, "timeout")
+					continue
+				}
 				if ctx.Err() == nil {
 					doubleBillPending = true
 					if retry, retryErr := retryOutage(cause, "timeout"); retry || retryErr != nil {
@@ -632,6 +679,15 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 			return out, err
 		}
 		if cause != nil {
+			if ctx.Err() == nil && followup && cause.Error() == "first-token timeout" {
+				if followupTimeoutRetried {
+					return out, cause
+				}
+				followupTimeoutRetried = true
+				doubleBillPending = true
+				out.RetryReasons = append(out.RetryReasons, "timeout")
+				continue
+			}
 			if ctx.Err() == nil {
 				doubleBillPending = true
 				if retry, retryErr := retryOutage(cause, "timeout"); retry || retryErr != nil {

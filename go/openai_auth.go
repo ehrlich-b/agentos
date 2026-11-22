@@ -155,6 +155,31 @@ func (a *planAuth) redact(v any) any {
 	}
 	return v
 }
+
+// redactHandshakeBody redacts before truncating, including credentials cut at the boundary.
+func (a *planAuth) redactHandshakeBody(body string) string {
+	a.secretMu.RLock()
+	defer a.secretMu.RUnlock()
+	for secret := range a.secrets {
+		body = strings.ReplaceAll(body, secret, "[redacted]")
+	}
+	if len(body) > 300 {
+		body = body[:300]
+	}
+	for secret := range a.secrets {
+		max := len(secret) - 1
+		if max > len(body) {
+			max = len(body)
+		}
+		for n := max; n > 0; n-- {
+			if strings.HasSuffix(body, secret[:n]) {
+				body = body[:len(body)-n] + "[redacted]"
+				break
+			}
+		}
+	}
+	return body
+}
 func (a *planAuth) save(c planCredential) error {
 	a.remember(c)
 	if e := os.MkdirAll(a.dir, 0700); e != nil {
@@ -185,6 +210,9 @@ func (a *planAuth) save(c planCredential) error {
 	return os.Rename(tmp, filepath.Join(a.dir, "openai-plan.json"))
 }
 func (a *planAuth) locked(fn func() error) error {
+	return a.lockedContext(context.Background(), fn)
+}
+func (a *planAuth) lockedContext(ctx context.Context, fn func() error) error {
 	if e := os.MkdirAll(a.dir, 0700); e != nil {
 		return e
 	}
@@ -193,8 +221,30 @@ func (a *planAuth) locked(fn func() error) error {
 		return e
 	}
 	defer f.Close()
-	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); e != nil {
-		return e
+	if ctx.Value(timedAttemptKey{}) == nil {
+		if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); e != nil {
+			return e
+		}
+	} else {
+		for {
+			if e = ctx.Err(); e != nil {
+				return e
+			}
+			e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			if e == nil {
+				break
+			}
+			if e != syscall.EWOULDBLOCK && e != syscall.EAGAIN {
+				return e
+			}
+			timer := time.NewTimer(20 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	return fn()
@@ -205,7 +255,7 @@ func (a *planAuth) discovery(ctx context.Context) (planDiscovery, error) {
 	if e != nil {
 		return d, e
 	}
-	resp, e := a.client.Do(req)
+	resp, e := doRequest(a.client, req)
 	if e != nil {
 		return d, e
 	}
@@ -226,7 +276,7 @@ func (a *planAuth) exchange(ctx context.Context, form url.Values) (planTokens, e
 		return t, e
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, e := a.client.Do(req)
+	resp, e := doRequest(a.client, req)
 	if e != nil {
 		return t, errors.New("token endpoint unavailable")
 	}
@@ -281,7 +331,7 @@ func (a *planAuth) verifyID(ctx context.Context, token, clientID, nonce string) 
 	if e != nil {
 		return "", e
 	}
-	resp, e := a.client.Do(req)
+	resp, e := doRequest(a.client, req)
 	if e != nil {
 		return "", errors.New("JWKS unavailable")
 	}
@@ -491,7 +541,7 @@ func (a *planAuth) login(ctx context.Context, port int, noBrowser bool) error {
 }
 func (a *planAuth) accessToken(ctx context.Context, force bool, stale string) (string, error) {
 	var token string
-	e := a.locked(func() error {
+	e := a.lockedContext(ctx, func() error {
 		c, e := a.load()
 		if e != nil {
 			return errors.New("cannot read plan credentials; run agentos login openai")
@@ -547,7 +597,7 @@ func (a *planAuth) logout(ctx context.Context) error {
 					break
 				}
 				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				resp, err := a.client.Do(req)
+				resp, err := doRequest(a.client, req)
 				if err == nil {
 					io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 					resp.Body.Close()
@@ -624,7 +674,7 @@ func (a *planAuth) models(ctx context.Context, endpoint string, out io.Writer) e
 			return errors.New("invalid models endpoint")
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := a.client.Do(req)
+		resp, err := doRequest(a.client, req)
 		if err != nil {
 			return errors.New("models endpoint unavailable")
 		}
@@ -645,7 +695,7 @@ func (a *planAuth) models(ctx context.Context, endpoint string, out io.Writer) e
 				Slug        string `json:"slug"`
 				DisplayName string `json:"display_name"`
 				Visibility  string `json:"visibility"`
-			} `json:"data"`
+			} `json:"models"`
 		}
 		err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&result)
 		resp.Body.Close()

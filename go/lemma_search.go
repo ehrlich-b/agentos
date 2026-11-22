@@ -96,7 +96,7 @@ func (r *runState) search(parent context.Context, text, decl string) (searchResu
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := doRequest(client, req)
 	if err != nil {
 		return result, err
 	}

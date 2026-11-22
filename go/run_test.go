@@ -62,7 +62,7 @@ func TestLeanConnectionFailureAppearsInJournal(t *testing.T) {
 		name, body, want string
 		status           int
 	}{
-		{"unavailable", "node unavailable", "Lean check: node: HTTP 503: node unavailable", http.StatusServiceUnavailable},
+		{"unavailable", "node unavailable", "Lean check: node: HTTP 500: node unavailable", http.StatusInternalServerError},
 		{"unauthorized", "", "Lean check: node: HTTP 401 Unauthorized", http.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -400,7 +400,7 @@ func TestNodeClientsIncludeHTTPStatus(t *testing.T) {
 		name, body, want string
 		status           int
 	}{
-		{"unavailable", "node unavailable\n", "node: HTTP 503: node unavailable", http.StatusServiceUnavailable},
+		{"unavailable", "node unavailable\n", "node: HTTP 500: node unavailable", http.StatusInternalServerError},
 		{"unauthorized", "missing secret\n", "node: HTTP 401 Unauthorized: missing secret", http.StatusUnauthorized},
 	} {
 		for _, endpoint := range []string{"check", "elab", "search"} {

@@ -13,6 +13,38 @@ import (
 	"time"
 )
 
+func TestEffortProviderDefaultsAndResume(t *testing.T) {
+	for _, tc := range []struct {
+		provider, restored, want string
+	}{
+		{"deepseek", "", "low"},
+		{"sail", "", "low"},
+		{"openai-plan", "", "max"},
+		{"openai-plan", "low", "low"},
+	} {
+		t.Run(tc.provider+"/"+tc.restored, func(t *testing.T) {
+			var o runOptions
+			f := flag.NewFlagSet("test", flag.ContinueOnError)
+			f.StringVar(&o.effort, "effort", "low", "reasoning effort")
+			providerFlags(f, &o)
+			if err := f.Parse([]string{"--provider=" + tc.provider}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.restored != "" {
+				if err := f.Set("effort", tc.restored); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := configureProvider(f, &o); err != nil {
+				t.Fatal(err)
+			}
+			if o.effort != tc.want {
+				t.Fatalf("effort = %q, want %q", o.effort, tc.want)
+			}
+		})
+	}
+}
+
 func TestSailPresetsAndHeader(t *testing.T) {
 	for _, tier := range []string{"balanced", "asap"} {
 		t.Run(tier, func(t *testing.T) {
@@ -45,7 +77,7 @@ func TestSailPresetsAndHeader(t *testing.T) {
 	var o runOptions
 	providerFlags(f, &o)
 	_ = f.Parse([]string{"--provider=sail", "--sail-tier=flex"})
-	if err := configureProvider(f, &o); err == nil || !strings.Contains(err.Error(), "Responses background mode") {
+	if err := configureProvider(f, &o); err != nil {
 		t.Fatalf("%v", err)
 	}
 }
@@ -162,5 +194,28 @@ func TestOverloaded503Waits(t *testing.T) {
 	out, err := c.request(ctx, map[string]any{})
 	if err == nil || calls != 1 || len(out.RetryReasons) == 0 || out.RetryReasons[0] != "overloaded" {
 		t.Fatalf("calls=%d %+v %v", calls, out, err)
+	}
+}
+
+func TestPlanTransportFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args  []string
+		want  string
+		valid bool
+	}{
+		{[]string{"--provider=openai-plan"}, "websocket", true},
+		{[]string{"--provider=openai-plan", "--plan-transport=http"}, "http", true},
+		{[]string{"--provider=openai-plan", "--plan-transport=bogus"}, "bogus", false},
+	} {
+		var o runOptions
+		f := flag.NewFlagSet("test", flag.ContinueOnError)
+		providerFlags(f, &o)
+		if err := f.Parse(tc.args); err != nil {
+			t.Fatal(err)
+		}
+		err := configureProvider(f, &o)
+		if o.planTransport != tc.want || (err == nil) != tc.valid {
+			t.Fatalf("%v: transport=%q err=%v", tc.args, o.planTransport, err)
+		}
 	}
 }

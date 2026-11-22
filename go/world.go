@@ -109,6 +109,7 @@ func clean(p string) string {
 // FS is one lane's view: base plus overlay. Safe for concurrent use by one lane's goroutines.
 type FS struct {
 	w        *World
+	readOnly bool
 	mu       sync.Mutex
 	over     map[string]*string // nil = deleted
 	overDirs map[string]bool
@@ -143,6 +144,9 @@ func (f *FS) Read(p string) (string, bool) {
 }
 
 func (f *FS) Write(p, s string) error {
+	if f.readOnly {
+		return fmt.Errorf("read-only world")
+	}
 	if !validWorldPath(p) {
 		return fmt.Errorf("invalid or overlong path")
 	}
@@ -174,6 +178,9 @@ func (f *FS) Write(p, s string) error {
 }
 
 func (f *FS) RemoveTreeEntry(p string) {
+	if f.readOnly {
+		return
+	}
 	p = clean(p)
 	if !f.IsDir(p) {
 		f.Remove(p)
@@ -189,6 +196,9 @@ func (f *FS) RemoveTreeEntry(p string) {
 	f.mu.Unlock()
 }
 func (f *FS) Remove(p string) bool {
+	if f.readOnly {
+		return false
+	}
 	p = clean(p)
 	if p == "/dev/null" {
 		return false
@@ -210,6 +220,9 @@ func (f *FS) Remove(p string) bool {
 }
 
 func (f *FS) Mkdir(p string) error {
+	if f.readOnly {
+		return fmt.Errorf("read-only world")
+	}
 	if !validWorldPath(p) {
 		return fmt.Errorf("invalid or overlong path")
 	}

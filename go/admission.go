@@ -46,14 +46,30 @@ func (r *runState) modelRequest(ctx context.Context, body any, canRetry ...func(
 	return r.modelRequestTracked(ctx, body, nil, canRetry...)
 }
 func (r *runState) modelRequestTracked(ctx context.Context, body any, tracker *promptTracker, canRetry ...func() bool) (completion, admissionResult, error) {
+	ctx = nextChainRequest(ctx)
+	_, client := r.modelBackend(ctx)
+	refill, pulse := r.refill, r.pulse
+	backend := backendFrom(ctx)
 	lane, _ := ctx.Value(laneContextKey{}).(int)
 	priority := r.opts.priorityLanes == 0 || lane <= r.opts.priorityLanes
+	if backend != nil && backend.spec != nil {
+		number, _ := ctx.Value(requestNumberKey{}).(uint64)
+		priority = number > 1
+		refill, pulse = backend.refill, backend.pulse
+		resume := pauseLaneWatchdog(ctx)
+		release, err := backend.slots.acquire(ctx, priority)
+		resume()
+		if err != nil {
+			return completion{FirstTokenMS: -1}, admissionResult{}, err
+		}
+		defer release()
+	}
 	class, demoted := priorityClass, false
 	if !priority {
 		class = backgroundClass
 	}
-	if r.refill != nil {
-		class, demoted = r.refill.classify(lane, priority)
+	if refill != nil && (backend == nil || backend.spec == nil) {
+		class, demoted = refill.classify(lane, priority)
 	}
 	result := admissionResult{class: class, demoted: demoted}
 	if r.opts.enginePriority {
@@ -72,7 +88,7 @@ func (r *runState) modelRequestTracked(ctx context.Context, body any, tracker *p
 		}
 		body = copyBody
 	}
-	if r.pulse != nil || r.refill != nil {
+	if pulse != nil || refill != nil {
 		requestBody, _ := body.(map[string]any)
 		messages, _ := requestBody["messages"].([]Message)
 		if tracker == nil {
@@ -83,10 +99,10 @@ func (r *runState) modelRequestTracked(ctx context.Context, body any, tracker *p
 		var release func()
 		var wait time.Duration
 		var err error
-		if r.refill != nil {
-			release, wait, err = r.refill.acquire(ctx, estimated, class)
+		if refill != nil {
+			release, wait, err = refill.acquire(ctx, estimated, class)
 		} else {
-			release, wait, err = r.pulse.Acquire(ctx, estimated)
+			release, wait, err = pulse.Acquire(ctx, estimated)
 		}
 		resumeWatchdog()
 		result.enabled, result.wait, result.estimatedTokens = true, wait, estimated
@@ -95,12 +111,12 @@ func (r *runState) modelRequestTracked(ctx context.Context, body any, tracker *p
 		}
 		defer release()
 		tracker.previous = len(messages)
-		c, err := r.client.request(ctx, body, canRetry...)
-		if r.refill != nil && class == priorityClass {
-			r.refill.charge(lane, c.Usage.Completion)
+		c, err := client.request(ctx, body, canRetry...)
+		if refill != nil && class == priorityClass {
+			refill.charge(lane, c.Usage.Completion)
 		}
 		return c, result, err
 	}
-	c, err := r.client.request(ctx, body, canRetry...)
+	c, err := client.request(ctx, body, canRetry...)
 	return c, result, err
 }

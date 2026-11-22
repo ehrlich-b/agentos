@@ -328,7 +328,7 @@ func TestPlanModelsFilteringAndRefresh(t *testing.T) {
 			if r.Header.Get("Authorization") != "Bearer rotated-access" {
 				t.Error("bad refreshed authorization")
 			}
-			fmt.Fprint(w, `{"data":[{"slug":"first","display_name":"First","visibility":"list"},{"slug":"hidden","visibility":"private"},{"slug":"second","display_name":"Second","visibility":"list"}]}`)
+			fmt.Fprint(w, `{"models":[{"slug":"first","display_name":"First","visibility":"list"},{"slug":"hidden","visibility":"private"},{"slug":"second","display_name":"Second","visibility":"list"}]}`)
 		}
 		return w.Result(), nil
 	})

@@ -1,10 +1,86 @@
-# AgentOS Go prototype
+# AgentOS Go
 
-This is an incomplete first cut, not yet suitable for an unattended proof run.
-The virtual shell and Lean node have not received a security review, and the
-Linux jail has not been exercised against a real Lean installation. See SECURITY.md
-for the unresolved isolation gaps. `run` refuses to start by default because
-the process sandbox is not implemented; `--no-sandbox` explicitly bypasses it.
+## One spec, one run
+
+A run spec binds the world image, JSONL tasks, profile, verifier pipeline, model
+backends, and admission policy. Paths in a spec are relative to that file.
+Use `~/` for credential references in your home directory.
+
+```sh
+agentos run rh-map-1120.json --dry-run
+agentos canary rh-map-1120.json
+agentos run rh-map-1120.json
+agentos resume runs/rh-map-1120
+agentos report runs/rh-map-1120 --json
+```
+
+`run` opens the canary barrier before starting bulk work. A passing receipt is
+bound to the binary, resolved configuration, and input content. The canary and
+run commands default to `runs/NAME-canary` and `runs/NAME`; both accept `--out`.
+Use `--set backends.arli.max_inflight=3` for an override on either command.
+Passing the same overrides to both commands lets the run reuse the receipt.
+
+### RH map
+
+Save as `rh-map-1120.json`. The `prompt` profile uses a read-only world and submits
+JSON answers. Task rows can supply `prompt`, `inline`, `params`, `schema`, and
+`max_turns` alongside their `id`. Each attempt stays with its selected backend.
+The three billing bases are reported independently, and the Luna cap uses the
+configured reservation for output tokens, including reasoning.
+
+```json
+{
+  "version": 1,
+  "name": "rh-map-1120",
+  "world": {"image": "map/world.tar.gz", "access": "read_only"},
+  "tasks": {"file": "map/tasks.jsonl", "profile": "prompt", "attempts": 2, "max_turns": 6},
+  "prompt": {"preamble_file": "map/PREAMBLE.md", "inline_max_bytes": 330000, "inline_overflow": "reject"},
+  "verifiers": [
+    {"name": "schema", "type": "schema", "schema_source": "task", "when": "inline", "on_reject": "feedback"},
+    {"name": "audit", "type": "review", "backend": "luna", "sample": 0.03, "when": "inline", "authority": "provisional", "on_reject": "flag"}
+  ],
+  "backends": [
+    {"name": "arli", "provider": "openai-compat", "base_url": "http://127.0.0.1:18431", "model": "DeepSeek-V4.1-Flash-1017",
+     "auth": {"type": "none"}, "headers": {"X-Arli-Job": "rhmap"}, "billing": "flat", "priority": 1, "max_sessions": 5, "max_inflight": 4},
+    {"name": "sail", "provider": "sail", "tier": "balanced", "auth": {"type": "key_file", "path": "~/.config/agentos/sail.key"},
+     "billing": "metered", "budget_usd": 10, "priority": 2, "weight": 3, "max_sessions": 24, "max_inflight": 24},
+    {"name": "luna", "provider": "openai-plan", "model": "gpt-6-luna", "effort": "low", "transport": "ws", "auth": {"type": "chatgpt_plan"},
+     "billing": "plan", "budget_usd": 50, "reserve_output_tokens": 24000, "priority": 2, "weight": 1, "max_sessions": 12, "max_inflight": 12}
+  ],
+  "pool": {"affinity": "attempt", "failover_after_errors": 3, "max_cold_restarts": 2, "tail_drain_tasks": 40},
+  "policy": {
+    "canary": {"tasks_per_backend": 5, "min_accept_rate": 0.8, "max_usd_per_accept": 0.08},
+    "yield_guard": {"scope": "per_backend", "window": 100, "min_accept_rate": 0.75},
+    "rejection": {"warn": 2, "stop": 3},
+    "duplicate": {"rate": 0.05}
+  },
+  "output": {"exports": [{"format": "answers-jsonl", "path": "answers.jsonl"}]}
+}
+```
+
+### Tau Ceti proof run
+
+Save as `tauceti-prove.json`. The `lean_proof` profile retains the Lean tools and
+writes kernel-checked packets. Proof rows may put `project`, `path`, `file`, and
+`decl` inside `params` or use the existing top-level fields.
+
+```json
+{
+  "version": 1,
+  "name": "tauceti-prove",
+  "world": {"image": "image.tar.gz", "access": "overlay"},
+  "tasks": {"file": "tasks.jsonl", "profile": "lean_proof", "attempts": 2},
+  "verifiers": [{"name": "lean", "type": "lean", "url": "http://127.0.0.1:18471", "secret_file": "~/.config/agentos/node.secret", "when": "inline", "authority": "gate", "on_reject": "feedback"}],
+  "backends": [{"name": "deepseek", "provider": "deepseek", "model": "deepseek-flash", "auth": {"type": "key_file", "path": "~/.config/agentos/deepseek.key"}, "billing": "metered", "budget_usd": 1, "max_sessions": 2, "max_inflight": 2}],
+  "pool": {"affinity": "attempt"},
+  "policy": {"canary": {"tasks_per_backend": 4, "min_accept_rate": 0.25}}
+}
+```
+
+Legacy flag invocations still work. Inspect their equivalent JSON with
+`agentos run --print-spec [legacy flags]`. Use `--no-sandbox`, `--metrics-addr`,
+and `--drain-file` on the CLI. macOS provides the runner's process sandbox.
+See SECURITY.md for the isolation boundaries.
 
 Build and test offline with Go 1.26 or newer:
 
@@ -107,12 +183,24 @@ agentos run --provider sail --sail-tier balanced --long-start \
 
 Sail Balanced costs $0.07 per million uncached input tokens, $0.005 per
 million cached input tokens, and $0.22 per million output tokens. `asap` is
-also supported; `flex` needs Responses background mode and is not supported.
+also supported. Flex costs $0.05, $0.004, and $0.15 respectively and uses
+the Responses API in background mode. Use `--sail-tier flex --long-start` for
+a first-request queue window of 70 minutes; subsequent requests in the same
+chain use `--first-token-timeout-followup` (default 3m). Without `--long-start`,
+every request has 10 minutes. Flex uses these queue
+deadlines instead of `--first-token-timeout` and `--stream-idle-timeout`.
+A timed-out accepted response is cancelled without resubmitting it. `--max-inflight` limits
+submitted requests, and the request journal records per-attempt queue times,
+poll counts, and cancellations.
 `--price UNCACHED,CACHED,OUTPUT` overrides the provider's prices per million
 for budgeting. `--first-token-timeout` and `--stream-idle-timeout` accept Go
-durations. `--long-start` defaults the first-token window to 20 minutes and
-protects it from the lane watchdog. In model review mode it also disables the
-overall review deadline; the model first-token and stream-idle timers still apply.
+durations. For streaming tiers, `--long-start` gives the first model request
+of each lane, task, and attempt a 20-minute first-token window by default.
+Later model requests in that chain use `--first-token-timeout-followup` (default
+3m). Both windows are protected from the lane watchdog. An explicit
+`--first-token-timeout` sets the first request window. In model review mode,
+Flex and `--long-start` disable the overall review deadline; request and attempt
+deadlines still apply.
 
 Sign in with ChatGPT to use plan-backed inference:
 
@@ -128,12 +216,122 @@ agentos logout openai
 
 `login` and `logout` run as trusted interactive commands without the process
 sandbox. Login opens a browser unless `--no-browser` is specified; the default
-callback port is 1455. Both `run` and `generate` support plan inference; model
-review (`--check-mode review`) is unavailable with this provider. Plan usage has
+callback port is 1455. Both `run` and `generate` support plan inference. The default
+plan reasoning effort is `max`; `--effort` can select `low`, `medium`, `high`,
+`xhigh`, or `max`. Plan inference uses one WebSocket per lane attempt, reusing
+it for continuation; `--plan-transport http` selects the previous HTTP transport.
+The journal records the transport, socket reuse, and whether a previous response
+ID was used. Plan usage has
 no dollar price, so `api_equivalent_usd` uses the configured per-model API
 prices for budgeting. An unrecognized model requires `--price`. A budget is
 reserved before each request, but Responses does not support an output-token
-limit here, so a single response can exceed the remaining estimate.
+limit here, so a single response can exceed the remaining estimate. Each plan
+conversation uses an opaque, stable prompt cache key. If the endpoint rejects
+it or the optional encrypted-reasoning include, the client drops that field and
+journals the change. A stream interrupted by a server error is retried once;
+`may_double_bill` marks the retry. The journal records terminal stream events,
+error codes and redacted messages, incomplete reasons, and the last five event
+types. Set `AGENTOS_PLAN_SSE_DEBUG` to a file path to append JSON lines of event
+types and error codes for each stream. Debug output excludes messages, response
+content and credentials; protect the file as operational metadata.
+
+## Legacy read-task flags
+
+Build a world image with `agentos image --out image.tar.gz --add 'docs=./docs'`.
+Each line in `read.jsonl` describes one task. For example:
+
+```json
+{"id":"overview","kind":"read","prompt":"Summarize the source in two sentences.","inline":["docs/overview.md"],"schema":{"type":"object","properties":{"summary":{"type":"string","maxLength":500}},"required":["summary"],"additionalProperties":false},"max_turns":6}
+```
+
+Paths in `inline` are relative to the image root at `/work`. Start each prompt
+with any text common to the batch, then add task-specific instructions. AgentOS
+sends the shared system prompt first, followed by the task prompt and the
+requested files in order. It includes up to `--inline-max-bytes` bytes of file
+contents (default 400000) and marks any truncation. The virtual `bash` starts
+in `/work` so the model can read more of the image.
+
+The model calls `submit_answer` with a JSON value. The validator supports
+`type`, `properties`, `required`, `enum`, `items`, `maxLength`, and
+`additionalProperties`. Validation errors include the JSON paths to correct.
+Three consecutive identical invalid submissions stop the task, even if the
+model uses bash between submissions. `max_turns` sets the per-attempt limit
+when present. Otherwise the run's `--max-turns` applies.
+
+An all-read file defaults to `--check-mode schema` and needs no Lean endpoint
+or secret. Mixed files use `lean` or `review` for their proof rows and schema
+validation for their read rows. `OUT/answers.jsonl` records each accepted
+answer with the provider, model, turns, usage, and cost of the accepting
+attempt. `agentos report OUT` includes spending across all attempts.
+`agentos run --resume OUT --no-sandbox` skips tasks with saved answers. Repeat
+any inline `--header` flags from the original command when resuming. The
+journal excludes their values. `--canary N` runs only the first N input rows,
+then prints budget dollars per task, acceptance rate, and median turns.
+
+**Sail Balanced**, with the standard Sail key file and a $1 budget:
+
+```sh
+agentos run --tasks read.jsonl --image image.tar.gz --out read-sail \
+  --provider sail --sail-tier balanced --lanes 8 --budget-usd 1 --no-sandbox
+```
+
+**OpenAI plan**, with Luna. Its budget uses API-equivalent cost and the
+recorded inference charge is zero.
+
+```sh
+agentos login openai
+agentos run --tasks read.jsonl --image image.tar.gz --out read-luna \
+  --provider openai-plan --model gpt-6-luna --lanes 4 --budget-usd 1 --no-sandbox
+```
+
+**Local key-holding proxy**, with a zero token price:
+
+```sh
+agentos run --tasks read.jsonl --image image.tar.gz --out read-proxy \
+  --base-url http://127.0.0.1:18431 --model DeepSeek-V4.1-Flash-1017 \
+  --key-file none --header X-Arli-Job=rhmap --price 0,0,0 \
+  --lanes 8 --budget-usd 0 --no-sandbox
+```
+
+### Multiple backends and cache affinity
+
+Save this configuration as `backends.json` to combine the three endpoints:
+
+```json
+[
+  {"name":"sail-balanced","provider":"sail","sail_tier":"balanced","budget_usd":0.35,"max_inflight":4},
+  {"name":"luna","provider":"openai-plan","model":"gpt-6-luna","budget_usd":0.65,"max_inflight":2},
+  {"name":"local-proxy","provider":"deepseek","base_url":"http://127.0.0.1:18431","model":"DeepSeek-V4.1-Flash-1017","key_file":"none","price":[0,0,0],"budget_usd":0,"max_inflight":4,"headers":{"X-Arli-Job":"rhmap"}}
+]
+```
+
+```sh
+agentos run --tasks read.jsonl --image image.tar.gz --out read-multi \
+  --backends backends.json --lanes 10 --budget-usd 1 --no-sandbox
+agentos report read-multi
+```
+
+Each backend has its own provider client, optional budget, and concurrent
+attempt limit. `weight` defaults to 1. The scheduler compares active attempts
+divided by weight among available backends. Each attempt keeps the selected
+backend through all turns and transport retries. An exhausted backend budget
+or a transient failure that outlasts the provider's retries allows a fresh
+attempt on a different backend, with a `cache_cold_restart` journal event.
+A restart does not consume a separate `--attempts` slot. The top-level budget
+includes API-equivalent plan costs. The zero-price proxy can continue serving
+tasks after the paid budget is exhausted.
+
+Backend names distinguish backends even when their provider and model match.
+`price` accepts either the CLI price string or an array of three numbers.
+Each value in `headers` can be a string or an array of strings. Omit
+`budget_usd` to use the shared budget only. `max_inflight` defaults to the
+run's request limit. Relative `key_file` paths are resolved from the backend
+configuration file's directory. Keep that file available for resume.
+The journal, exit reconciliation, and report attribute tasks, accepted results,
+budget cost per task, cache-hit rate, and median time to first token to each
+backend. A task that restarts can count against multiple backends. A backend
+without first-token measurements, such as Sail Flex's background Responses,
+has no median TTFT.
 
 ## Model request admission
 
@@ -204,7 +402,7 @@ such as stuck, turn limit, budget, or peak gate are reported in the journal and
 do not by themselves make the command fail. Check the report or packets when
 accepted proofs are required.
 
-Embed the revision at build time with `-ldflags "-X main.binaryCommit=$(git rev-parse --short HEAD)"`; without it the revision is `dev`. Use `agentos report RUN_DIR` or `agentos report --json RUN_DIR` to summarize the latest run in an appended journal. The report includes per-task attempts, turns, cost, last Lean outcome and elapsed time, request cache hit percentage and connections, retry reasons, tool and Lean outcome counts, Lean timing percentiles, and the top 20 shell command words. Millisecond durations use monotonic elapsed time. Request byte counts are HTTP body bytes handed to the transport and read from responses, summed across retries, not wire-level headers or framing; connection IDs are local addresses. A missing first token is recorded as `-1` ms.
+Embed the revision at build time with `-ldflags "-X main.binaryCommit=$(git rev-parse --short HEAD)"`; without it the revision is `dev`. Use `agentos report RUN_DIR` or `agentos report --json RUN_DIR` to summarize the latest run in an appended journal. The report includes per-task attempts, turns, cost, last Lean outcome and elapsed time, request cache hit percentage and connections, retry reasons, tool and Lean outcome counts, Lean timing percentiles, and the top 20 shell command words. Millisecond durations use monotonic elapsed time. Request byte counts are HTTP body bytes or WebSocket frame bytes sent and received, summed across retries; connection IDs are local addresses. A missing first token is recorded as `-1` ms.
 
 An output-limited model response (`finish_reason: length`) is recorded in the transcript but discarded from the conversation, including any partial tool calls. The lane preserves its files and earlier conversation and asks for a smaller next step, at most twice per attempt; a third truncated response ends the attempt as `output_limit`. Continuations still consume the normal turns and budget. The transcript records the discarded completion and the synthetic continuation messages, so it is an audit log rather than a verbatim replay of messages sent to the provider.
 
@@ -323,7 +521,7 @@ at `:96`).
 
 ### Model review and subsequent Lean checks
 
-`run --check-mode review --review-effort low --review-max-tokens 16384 --review-max-turns 8` substitutes a separate model review for each `lean_check`. The same tasks and image work in the default `--check-mode lean`. Review mode needs no node secret or Lean connection; `--search-tool` and `--lean-ssh` cannot be used in this mode. Reviewer tools are read-only `grep`, `cat`, and `ls` on the lane's virtual world. The response is explicitly labeled **Model review (not Lean)**; a model verdict is never a Lean acceptance.
+`run --check-mode review --review-effort low --review-max-tokens 16384 --review-max-turns 8` substitutes a separate model review for each `lean_check`. The reviewer uses the worker model unless `--review-model` selects another model; plan reviewers use their own WebSocket per review. The same tasks and image work in the default `--check-mode lean`. Review mode needs no node secret or Lean connection; `--search-tool` and `--lean-ssh` cannot be used in this mode. Reviewer tools are read-only `grep`, `cat`, and `ls` on the lane's virtual world. The response is explicitly labeled **Model review (not Lean)**; a model verdict is never a Lean acceptance.
 
 A Lean-mode lane calls `finish` after a successful final `lean_check`; its summary is saved in the accepted packet metadata. A checked proof without a final submission does not create a packet. The same summary is carried through review-mode final candidates to their accepted packets.
 
@@ -357,8 +555,11 @@ without model-stream bytes or completed tools for that interval is canceled
 and recorded as `stall`. The watchdog pauses while a Lean check or model review
 is in progress. `--lean-timeout` (default 30m) bounds each check or review,
 including node queueing. A timed-out check returns a tool error so the model
-can retry; parent cancellation still stops the attempt. Cancellation is cooperative and cannot guarantee
-termination of a tool that ignores its context.
+can retry; parent cancellation still stops the attempt. `--attempt-timeout`
+(default 0, disabled) caps each attempt wall-clock time, cancels its model and
+Lean requests, records `attempt_timeout`, and moves the lane on. A transport
+that ignores cancellation may continue running in the background, but cannot
+hold the lane or run open.
 
 These controls do not yet provide crash resume, outage-aware backoff, health
 classification, or proof of 256-lane reliability. A drained run cannot yet be

@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
+	"os"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type planResponse struct {
@@ -24,6 +27,81 @@ type planResponse struct {
 	connectionID             string
 	connectionIDs            []string
 	connectionReused         bool
+	diagnostics              []planDiagnostic
+	eventTypes               []string
+	cacheKeyDropped          bool
+	responseID               string
+	previousUsed             bool
+	httpFallback             bool
+}
+
+type planDiagnostic struct {
+	TerminalEvent    string   `json:"terminal_event"`
+	ErrorCode        string   `json:"error_code"`
+	ErrorMessage     string   `json:"error_message"`
+	IncompleteReason string   `json:"incomplete_reason"`
+	LastEvents       []string `json:"last_sse_events"`
+	HasError         bool     `json:"-"`
+	ErrorType        string   `json:"-"`
+	ErrorParam       string   `json:"-"`
+}
+
+type planStreamError struct{ code, kind string }
+
+func (e *planStreamError) Error() string { return "Responses request failed" }
+func planLimitCode(code string) bool {
+	return code == "subscription_sharing_usage_limit_exceeded" || code == "subscription_sharing_usage_unavailable"
+}
+func planServerCode(code string) bool {
+	code = strings.ToLower(code)
+	return strings.Contains(code, "server_error") || strings.Contains(code, "rate_limit") || strings.Contains(code, "overloaded") || strings.Contains(code, "service_unavailable") || strings.Contains(code, "temporarily_unavailable")
+}
+func planSafeMetadata(s string) string {
+	if len(s) > 128 || s == "" {
+		return ""
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-') {
+			return ""
+		}
+	}
+	return s
+}
+func truncatePlanMessage(s string) string {
+	if utf8.RuneCountInString(s) > 300 {
+		return string([]rune(s)[:300])
+	}
+	return s
+}
+
+var planDebugMu sync.Mutex
+
+func planDebugEvents(events []string, diagnostics []planDiagnostic) {
+	path := os.Getenv("AGENTOS_PLAN_SSE_DEBUG")
+	if path == "" {
+		return
+	}
+	// Only protocol identifiers are written; error messages can echo user content.
+	errs := make([]map[string]string, 0, len(diagnostics))
+	for _, d := range diagnostics {
+		if d.HasError {
+			errs = append(errs, map[string]string{"code": planSafeMetadata(d.ErrorCode)})
+		}
+	}
+	if events == nil {
+		events = []string{}
+	}
+	line, err := json.Marshal(map[string]any{"events": events, "errors": errs})
+	if err != nil {
+		return
+	}
+	planDebugMu.Lock()
+	defer planDebugMu.Unlock()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err == nil {
+		_, _ = f.Write(append(line, '\n'))
+		_ = f.Close()
+	}
 }
 
 var errPlanLimit = errors.New("plan usage limit")
@@ -39,7 +117,11 @@ func planBody(model, effort, instructions string, input []json.RawMessage, tools
 		if !ok {
 			return nil, errors.New("invalid Responses tool")
 		}
-		flat = append(flat, map[string]any{"type": "function", "name": fn["name"], "description": fn["description"], "parameters": fn["parameters"]})
+		flatTool := map[string]any{"type": "function", "name": fn["name"], "description": fn["description"], "parameters": fn["parameters"]}
+		if strict, ok := fn["strict"].(bool); ok {
+			flatTool["strict"] = strict
+		}
+		flat = append(flat, flatTool)
 	}
 	body := map[string]any{"model": model, "input": input, "instructions": instructions, "tools": flat, "tool_choice": "auto", "reasoning": map[string]any{"effort": effort}, "store": false, "stream": true}
 	if include {
@@ -59,7 +141,7 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 	var out planResponse
 	out.completion.Message.Role = "assistant"
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 4096), 8<<20)
+	scanner.Buffer(make([]byte, 4096), 65<<20)
 	var data []string
 	done := false
 	items := map[int]json.RawMessage{}
@@ -77,6 +159,7 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 			OutputIndex int             `json:"output_index"`
 			Item        json.RawMessage `json:"item"`
 			Response    struct {
+				ID    string `json:"id"`
 				Usage struct {
 					Input        int64 `json:"input_tokens"`
 					InputDetails struct {
@@ -88,12 +171,64 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 					} `json:"output_tokens_details"`
 				} `json:"usage"`
 				Error struct {
-					Code string `json:"code"`
+					Code    string `json:"code"`
+					Type    string `json:"type"`
+					Param   string `json:"param"`
+					Message string `json:"message"`
 				} `json:"error"`
+				IncompleteDetails struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
 			} `json:"response"`
+			Error struct {
+				Code    string `json:"code"`
+				Type    string `json:"type"`
+				Param   string `json:"param"`
+				Message string `json:"message"`
+			} `json:"error"`
+			Code    string `json:"code"`
+			Param   string `json:"param"`
+			Message string `json:"message"`
 		}
 		if json.Unmarshal([]byte(payload), &event) != nil {
 			return errors.New("invalid Responses SSE")
+		}
+		typ := planSafeMetadata(event.Type)
+		if typ != "error" && !strings.HasPrefix(typ, "response.") {
+			typ = ""
+		}
+		if typ != "" {
+			out.eventTypes = append(out.eventTypes, typ)
+		}
+		diagnostic := func() planDiagnostic {
+			code, message, errorType := event.Response.Error.Code, event.Response.Error.Message, event.Response.Error.Type
+			if errorType == "" {
+				errorType = event.Error.Type
+			}
+			if code == "" {
+				code = event.Error.Code
+			}
+			if message == "" {
+				message = event.Error.Message
+			}
+			if code == "" {
+				code = event.Code
+			}
+			if message == "" {
+				message = event.Message
+			}
+			param := event.Response.Error.Param
+			if param == "" {
+				param = event.Error.Param
+			}
+			if param == "" {
+				param = event.Param
+			}
+			last := out.eventTypes
+			if len(last) > 5 {
+				last = last[len(last)-5:]
+			}
+			return planDiagnostic{TerminalEvent: typ, ErrorCode: code, ErrorMessage: message, IncompleteReason: event.Response.IncompleteDetails.Reason, ErrorType: errorType, ErrorParam: param, HasError: event.Type == "response.failed" || event.Type == "error", LastEvents: append([]string{}, last...)}
 		}
 		switch event.Type {
 		case "response.output_text.delta":
@@ -160,6 +295,7 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 				out.completion.Streamed = true
 			}
 		case "response.completed", "response.incomplete":
+			out.responseID = event.Response.ID
 			u := event.Response.Usage
 			out.completion.Usage.Prompt = u.Input
 			out.completion.Usage.PromptCacheHit = u.InputDetails.Cached
@@ -169,13 +305,16 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 			out.completion.Finish = "stop"
 			if event.Type == "response.incomplete" {
 				out.completion.Finish = "length"
+				out.diagnostics = append(out.diagnostics, diagnostic())
 			}
 			done = true
-		case "response.failed":
-			if event.Response.Error.Code == "subscription_sharing_usage_limit_exceeded" || event.Response.Error.Code == "subscription_sharing_usage_unavailable" {
+		case "response.failed", "error":
+			d := diagnostic()
+			out.diagnostics = append(out.diagnostics, d)
+			if planLimitCode(d.ErrorCode) {
 				return errPlanLimit
 			}
-			return errors.New("Responses request failed")
+			return &planStreamError{code: d.ErrorCode, kind: d.ErrorType}
 		}
 		return nil
 	}
@@ -190,12 +329,22 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 		}
 	}
 	if e := scanner.Err(); e != nil {
-		return out, e
+		last := out.eventTypes
+		if len(last) > 5 {
+			last = last[len(last)-5:]
+		}
+		out.diagnostics = append(out.diagnostics, planDiagnostic{TerminalEvent: "stream ended without response.completed", LastEvents: append([]string{}, last...)})
+		return out, errIncompleteSSE
 	}
 	if e := process(); e != nil {
 		return out, e
 	}
 	if !done {
+		last := out.eventTypes
+		if len(last) > 5 {
+			last = last[len(last)-5:]
+		}
+		out.diagnostics = append(out.diagnostics, planDiagnostic{TerminalEvent: "stream ended without response.completed", LastEvents: append([]string{}, last...)})
 		return out, errIncompleteSSE
 	}
 	for i := 0; i <= maxIndex; i++ {
@@ -215,11 +364,21 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 // planResponseClient supplies the HTTP exchange independently of run scheduling.
 // Its limit latch is shared by all callers using the same instance.
 type planResponseClient struct {
-	auth        *planAuth
-	endpoint    string
-	mu          sync.Mutex
-	limited     bool
-	omitInclude bool
+	backendRetries int
+	headers        http.Header
+	auth           *planAuth
+	recovery       *planRecovery
+	wsSleep        func(context.Context, time.Duration) error
+	wsDelay        func(int, time.Duration) time.Duration
+	endpoint       string
+	transport      string
+	modelHTTP      *http.Client
+	dialContext    func(context.Context, string, string) (net.Conn, error)
+	chains         map[string]*planSocket
+	mu             sync.Mutex
+	limited        bool
+	omitInclude    bool
+	omitCacheKey   bool
 }
 
 type planAuthError struct{ err error }
@@ -238,7 +397,7 @@ func (e *planHTTPError) Error() string {
 func (c *planResponseClient) request(ctx context.Context, model, effort, instructions string, input []json.RawMessage, tools []any, onToken func(), onReads ...func()) (planResponse, bool, error) {
 	var empty planResponse
 	c.mu.Lock()
-	limited, omit := c.limited, c.omitInclude
+	limited, omit, omitCache := c.limited, c.omitInclude, c.omitCacheKey
 	c.mu.Unlock()
 	if limited {
 		return empty, false, errPlanLimit
@@ -264,6 +423,12 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 		if err != nil {
 			return empty, dropped, err
 		}
+		if spec := wireSettingsFrom(ctx); spec != nil {
+			applyWireExtras(body, spec)
+		}
+		if key, _ := ctx.Value(planCacheContextKey{}).(string); key != "" && !omitCache {
+			body["prompt_cache_key"] = key
+		}
 		raw, err := json.Marshal(body)
 		if err != nil {
 			return empty, dropped, err
@@ -277,6 +442,10 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 		if err != nil {
 			return empty, dropped, errors.New("invalid Responses endpoint")
 		}
+		if wireSettingsFrom(ctx) != nil {
+			req.GetBody = nil
+		}
+		addModelHeaders(req, c.headers)
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		observer, _ := ctx.Value(httpAttemptContextKey{}).(httpAttemptObserver)
@@ -287,8 +456,9 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 			}
 		}
 		empty.bytesSent += int64(len(raw))
-		resp, err := c.auth.client.Do(req)
+		resp, err := doRequest(c.auth.client, req)
 		if err != nil {
+			planDebugEvents(nil, nil)
 			if observer != nil {
 				if e := observer(false, id, 1, started, 0, "network", int64(len(raw)), 0); e != nil {
 					return empty, dropped, e
@@ -309,6 +479,8 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 			return nil
 		}
 		if resp.StatusCode == http.StatusUnauthorized && !refreshed {
+			planDebugEvents(nil, nil)
+			empty.diagnostics = append(empty.diagnostics, planDiagnostic{TerminalEvent: "http_error", LastEvents: []string{}})
 			resp.Body.Close()
 			if e := finish("http_401"); e != nil {
 				return empty, dropped, e
@@ -335,6 +507,7 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 				Detail string `json:"detail"`
 				Error  struct {
 					Message string `json:"message"`
+					Code    string `json:"code"`
 					Param   string `json:"param"`
 				} `json:"error"`
 			}
@@ -348,7 +521,19 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 					message = strings.ReplaceAll(message, secret, "[redacted]")
 				}
 			}
-			message = c.auth.redact(message).(string)
+			message = truncatePlanMessage(c.auth.redact(message).(string))
+			code := c.auth.redact(detail.Error.Code).(string)
+			d := planDiagnostic{TerminalEvent: "http_error", ErrorCode: code, ErrorMessage: message, LastEvents: []string{}, HasError: detail.Error.Code != "" || detail.Error.Message != ""}
+			empty.diagnostics = append(empty.diagnostics, d)
+			planDebugEvents(nil, []planDiagnostic{d})
+			if !omitCache && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && (detail.Error.Param == "prompt_cache_key" || strings.Contains(strings.ToLower(message), "prompt_cache_key")) {
+				omitCache = true
+				empty.cacheKeyDropped = true
+				c.mu.Lock()
+				c.omitCacheKey = true
+				c.mu.Unlock()
+				continue
+			}
 			if !omit && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && (detail.Error.Param == "include" || strings.Contains(strings.ToLower(message), "include")) {
 				omit = true
 				dropped = true
@@ -361,6 +546,32 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 		}
 		out, err := parsePlanSSE(counter, onToken)
 		resp.Body.Close()
+		if err != nil && len(out.diagnostics) == 0 {
+			last := out.eventTypes
+			if len(last) > 5 {
+				last = last[len(last)-5:]
+			}
+			out.diagnostics = append(out.diagnostics, planDiagnostic{TerminalEvent: "stream ended without response.completed", LastEvents: append([]string{}, last...)})
+		}
+		for i := range out.diagnostics {
+			d := &out.diagnostics[i]
+			for _, secret := range secrets {
+				if secret != "" {
+					d.ErrorMessage = strings.ReplaceAll(d.ErrorMessage, secret, "[redacted]")
+					d.ErrorCode = strings.ReplaceAll(d.ErrorCode, secret, "[redacted]")
+					d.IncompleteReason = strings.ReplaceAll(d.IncompleteReason, secret, "[redacted]")
+				}
+			}
+			d.ErrorMessage = truncatePlanMessage(c.auth.redact(d.ErrorMessage).(string))
+			d.ErrorCode = c.auth.redact(d.ErrorCode).(string)
+			d.IncompleteReason = c.auth.redact(d.IncompleteReason).(string)
+		}
+		for i := range out.eventTypes {
+			out.eventTypes[i] = planSafeMetadata(c.auth.redact(out.eventTypes[i]).(string))
+		}
+		planDebugEvents(out.eventTypes, out.diagnostics)
+		out.cacheKeyDropped = empty.cacheKeyDropped
+		out.diagnostics = append(empty.diagnostics, out.diagnostics...)
 		if errors.Is(err, errPlanLimit) {
 			c.mu.Lock()
 			c.limited = true

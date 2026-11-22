@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -20,41 +21,65 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 type task struct {
-	ID      string          `json:"id"`
-	Project string          `json:"project"`
-	Path    string          `json:"path"`
-	File    string          `json:"file"`
-	Decl    string          `json:"decl"`
-	Sources json.RawMessage `json:"sources"`
-	Notes   json.RawMessage `json:"notes"`
+	ID              string          `json:"id"`
+	Project         string          `json:"project"`
+	Path            string          `json:"path"`
+	File            string          `json:"file"`
+	Decl            string          `json:"decl"`
+	Sources         json.RawMessage `json:"sources"`
+	Notes           json.RawMessage `json:"notes"`
+	Profile         string          `json:"profile,omitempty"`
+	Params          json.RawMessage `json:"params,omitempty"`
+	specUser        string
+	inlineOmissions []inlineOmission
+	duplicateOf     string
+	verifiers       []verifierSpec
+	Kind            string          `json:"kind,omitempty"`
+	Prompt          string          `json:"prompt,omitempty"`
+	Inline          []string        `json:"inline,omitempty"`
+	Schema          json.RawMessage `json:"schema,omitempty"`
+	MaxTurns        int             `json:"max_turns,omitempty"`
+	readSchema      *readSchema
 }
 type job struct {
 	task    task
 	attempt int
 }
 type runOptions struct {
+	specRun                                                               *specRun
+	nodeSleep                                                             func(context.Context, time.Duration) error
+	nodeNow                                                               func() time.Time
+	planWSSleep                                                           func(context.Context, time.Duration) error
+	planWSDelay                                                           func(int, time.Duration) time.Duration
 	command                                                               string
-	provider, sailTier, price                                             string
+	provider, sailTier, price, planTransport                              string
 	priceTable                                                            tokenPrices
+	sandboxBackend                                                        func(string, *runOptions) error
+	backendsFile, backendsHash                                            string
+	explicitFirstTokenTimeout                                             bool
+	inlineMax                                                             int
+	headers                                                               http.Header
 	priceSet, longStart                                                   bool
 	tasks, image, out, model, effort, leanURL, ssh, keyFile, baseURL      string
 	resume, dedupeFile                                                    string
-	nodeSecretFile, checkMode, reviewEffort                               string
+	nodeSecretFile, checkMode, reviewEffort, reviewModel                  string
 	reviewMaxTokens, reviewMaxTurns                                       int
 	lanes, attempts, maxTokens, maxTurns, maxInflight                     int
 	budget, boxRate                                                       float64
 	allowPeak, searchTool                                                 bool
 	modelHTTP, nodeHTTP                                                   *http.Client
-	firstTokenTimeout, streamIdleTimeout                                  time.Duration
+	firstTokenTimeout, followupTokenTimeout, streamIdleTimeout            time.Duration
+	attemptTimeout                                                        time.Duration
 	stallTimeout, leanTimeout                                             time.Duration
 	modelRetryMax                                                         time.Duration
 	drainFile                                                             string
@@ -79,11 +104,15 @@ var toolSpecs = []any{
 	toolSpec("finish", "Finish this attempt", map[string]any{"status": map[string]any{"type": "string", "enum": []string{"proved", "stuck"}}, "summary": map[string]any{"type": "string"}}, []string{"status", "summary"}),
 }
 
-func toolSpec(name, description string, properties map[string]any, required []string) any {
+func toolSpec(name, description string, properties map[string]any, required []string, strict ...bool) any {
 	if required == nil {
 		required = []string{} // DeepSeek rejects "required": null
 	}
-	return map[string]any{"type": "function", "function": map[string]any{"name": name, "description": description, "parameters": map[string]any{"type": "object", "properties": properties, "required": required}}}
+	fn := map[string]any{"name": name, "description": description, "parameters": map[string]any{"type": "object", "properties": properties, "required": required}}
+	if len(strict) > 0 {
+		fn["strict"] = strict[0]
+	}
+	return map[string]any{"type": "function", "function": fn}
 }
 
 var binaryCommit = "dev"
@@ -97,10 +126,16 @@ func newRunID() string {
 	return hex.EncodeToString(b)
 }
 
+var errAttemptTimeout = errors.New("attempt timeout")
+
 type attemptStats struct {
+	ID, Round       int
+	Backend         string
 	started         time.Time
 	finished        time.Time
 	Outcome         string  `json:"outcome"`
+	Verdict         string  `json:"verdict,omitempty"`
+	Duplicate       bool    `json:"-"`
 	Turns           int     `json:"turns"`
 	Usage           Usage   `json:"usage"`
 	Cost            float64 `json:"cost"`
@@ -111,6 +146,19 @@ type attemptStats struct {
 }
 
 type runState struct {
+	backends        []*runBackend
+	backendChanged  chan struct{}
+	basisReserved   map[string]float64
+	basisSpent      map[string]float64
+	pendingTasks    int
+	canaryPins      map[string]string
+	yieldBackends   map[string]*yieldMonitor
+	yieldTotal      *yieldMonitor
+	nextBackend     int
+	taskStops       map[string]string
+	nodeBusyMu      sync.Mutex
+	nodeBusyWaits   int
+	nodeBusyWaitMS  int64
 	metrics         *metricsRegistry
 	stateMu         sync.Mutex
 	laneStates      []string
@@ -125,6 +173,7 @@ type runState struct {
 	world           *World
 	mu              sync.Mutex
 	journal         *os.File
+	answers         *os.File
 	journalErr      error
 	planFatal       error
 	spent, reserved float64
@@ -191,6 +240,7 @@ type checkWait struct {
 	done   chan struct{}
 	result checkResult
 	err    error
+	busy   atomic.Bool
 }
 
 func redactValue(v any, secret string) any {
@@ -232,6 +282,10 @@ func redactJSONValue(v any, secret string) any {
 func (r *runState) log(v any) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.logLocked(v)
+}
+
+func (r *runState) logLocked(v any) error {
 	if r.journalErr != nil {
 		return r.journalErr
 	}
@@ -242,10 +296,7 @@ func (r *runState) log(v any) error {
 	}
 	entry["ts"] = timestamp()
 	entry["run"] = r.runID
-	value := redactValue(redactValue(entry, r.secret), r.nodeSecret)
-	if r.client != nil && r.client.plan != nil {
-		value = r.client.plan.auth.redact(value)
-	}
+	value := r.redact(entry)
 	b, err := json.Marshal(value)
 	if err == nil {
 		b = append(b, '\n')
@@ -266,10 +317,31 @@ func (r *runState) log(v any) error {
 	return r.journalErr
 }
 
+func (r *runState) redact(v any) any {
+	v = redactValue(redactValue(v, r.secret), r.nodeSecret)
+	if len(r.backends) == 0 {
+		if r.client != nil && r.client.plan != nil {
+			v = r.client.plan.auth.redact(v)
+		}
+		return v
+	}
+	for _, b := range r.backends {
+		v = redactValue(v, b.client.key)
+		if b.client.plan != nil {
+			v = b.client.plan.auth.redact(v)
+		}
+	}
+	return v
+}
+
 // observeHTTP journals one start and one terminal record per transport attempt.
 func (r *runState) observeHTTP(ctx context.Context, lane int, task string, attempt, turn, reviewTurn int) context.Context {
+	o, _ := r.modelBackend(ctx)
 	return context.WithValue(ctx, httpAttemptContextKey{}, httpAttemptObserver(func(start bool, id string, try int, at time.Time, status int, outcome string, sent, received int64) error {
-		v := map[string]any{"provider": r.opts.provider, "tier": r.opts.sailTier, "event": "http_attempt", "id": id, "lane": lane, "task": task, "attempt": attempt, "turn": turn, "try": try, "start": at.UTC().Format(time.RFC3339Nano)}
+		v := map[string]any{"provider": o.provider, "event": "http_attempt", "id": id, "lane": lane, "task": task, "attempt": attempt, "turn": turn, "try": try, "start": at.UTC().Format(time.RFC3339Nano)}
+		if o.provider == "sail" {
+			v["tier"] = o.sailTier
+		}
 		if reviewTurn > 0 {
 			v["review_turn"] = reviewTurn
 		}
@@ -279,7 +351,21 @@ func (r *runState) observeHTTP(ctx context.Context, lane int, task string, attem
 			v["phase"], v["end"], v["outcome"] = "end", time.Now().UTC().Format(time.RFC3339Nano), outcome
 			v["status"], v["bytes_sent"], v["bytes_received"] = status, sent, received
 		}
-		return r.log(v)
+		if bill := billingFrom(ctx); bill != nil {
+			backendFrom(ctx).tag(v)
+			if round, ok := ctx.Value(backendRoundKey{}).(int); ok {
+				v["round"] = round
+			}
+			if start && outcome != "nonbillable" {
+				return bill.start(ctx, v)
+			}
+			if !start && id == bill.active && rejectedBeforeBilling(status) {
+				if err := bill.settle(0, Usage{}, true); err != nil {
+					return err
+				}
+			}
+		}
+		return r.logAttempt(ctx, v)
 	}))
 }
 func (r *runState) reserve(amount float64) bool {
@@ -334,6 +420,10 @@ func (r *runState) reserveGenerate(ctx context.Context, amount float64) bool {
 func (r *runState) settle(amount float64, u Usage, cost float64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.settleLocked(amount, u, cost)
+}
+
+func (r *runState) settleLocked(amount float64, u Usage, cost float64) {
 	if r.opts.boxRate == 0 || r.opts.provider == "openai-plan" {
 		r.reserved -= amount
 		r.spent += cost
@@ -381,6 +471,9 @@ func (r *runState) check(ctx context.Context, text, decl string) (checkResult, e
 		r.checkMu.Unlock()
 		select {
 		case <-ctx.Done():
+			if call.busy.Load() {
+				return checkResult{}, &nodeBusyError{ctx.Err()}
+			}
 			return checkResult{}, ctx.Err()
 		case <-call.done:
 			out := call.result
@@ -403,7 +496,8 @@ func (r *runState) check(ctx context.Context, text, decl string) (checkResult, e
 		r.checkMu.Unlock()
 	}()
 	raw, _ := json.Marshal(checkRequest{Text: text, Decl: decl})
-	req, e := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(r.opts.leanURL, "/")+"/check", bytes.NewReader(raw))
+	requestCtx := context.WithValue(ctx, nodeBusyObservedKey{}, &call.busy)
+	req, e := http.NewRequestWithContext(requestCtx, "POST", strings.TrimRight(r.opts.leanURL, "/")+"/check", bytes.NewReader(raw))
 	if e != nil {
 		call.err = e
 		return call.result, e
@@ -416,7 +510,7 @@ func (r *runState) check(ctx context.Context, text, decl string) (checkResult, e
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, e := client.Do(req)
+	resp, e := r.doNodeRequest(client, req)
 	if e != nil {
 		call.err = e
 		return call.result, e
@@ -429,7 +523,9 @@ func (r *runState) check(ctx context.Context, text, decl string) (checkResult, e
 	call.err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&call.result)
 	return call.result, call.err
 }
-func readTasks(p string) ([]task, error) {
+func readTasks(p string) ([]task, error) { return readProfileTasks(p, "") }
+
+func readProfileTasks(p, defaultProfile string) ([]task, error) {
 	f, e := os.Open(p)
 	if e != nil {
 		return nil, e
@@ -439,7 +535,7 @@ func readTasks(p string) ([]task, error) {
 	sc.Buffer(make([]byte, 4096), 16<<20)
 	var tasks []task
 	ids := map[string]bool{}
-	validID := regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+	validID := validTaskID
 	for sc.Scan() {
 		if strings.TrimSpace(sc.Text()) == "" {
 			continue
@@ -452,11 +548,51 @@ func readTasks(p string) ([]task, error) {
 			return nil, fmt.Errorf("invalid or duplicate task id %q", t.ID)
 		}
 		ids[t.ID] = true
-		if t.Path == "" || strings.HasPrefix(t.Path, "/") || path.Clean(t.Path) == ".." || strings.HasPrefix(path.Clean(t.Path), "../") {
-			return nil, fmt.Errorf("invalid task path %q", t.Path)
+		if defaultProfile != "" {
+			if t.Profile == "" {
+				t.Profile = defaultProfile
+				if t.Kind == "read" {
+					t.Profile = "prompt"
+				}
+				if t.Kind == "proof" {
+					t.Profile = "lean_proof"
+				}
+			}
+			if !validProfile(t.Profile) || t.Kind == "read" && t.Profile != "prompt" || t.Kind == "proof" && t.Profile != "lean_proof" || t.MaxTurns < 0 {
+				return nil, fmt.Errorf("task %s: invalid profile or limit", t.ID)
+			}
+			if len(t.Params) > 0 {
+				var params map[string]json.RawMessage
+				if err := json.Unmarshal(t.Params, &params); err != nil || params == nil {
+					return nil, fmt.Errorf("task %s: params must be an object", t.ID)
+				}
+				if t.Profile == "lean_proof" {
+					for name, dst := range map[string]*string{"project": &t.Project, "path": &t.Path, "file": &t.File, "decl": &t.Decl} {
+						if raw, ok := params[name]; ok {
+							var value string
+							if err := json.Unmarshal(raw, &value); err != nil || *dst != "" && *dst != value {
+								return nil, fmt.Errorf("task %s: invalid or conflicting params.%s", t.ID, name)
+							}
+							*dst = value
+						}
+					}
+				}
+			}
 		}
-		if _, _, e = proofRegion(t.File, t.Decl); e != nil {
-			return nil, fmt.Errorf("task %s: %w", t.ID, e)
+		switch {
+		case t.isRead() && oneOf(t.Kind, "", "read"):
+			if err := t.validateRead(); err != nil {
+				return nil, fmt.Errorf("task %s: %w", t.ID, err)
+			}
+		case oneOf(t.Kind, "", "proof"):
+			if t.Path == "" || strings.HasPrefix(t.Path, "/") || path.Clean(t.Path) == ".." || strings.HasPrefix(path.Clean(t.Path), "../") {
+				return nil, fmt.Errorf("invalid task path %q", t.Path)
+			}
+			if _, _, e = proofRegion(t.File, t.Decl); e != nil {
+				return nil, fmt.Errorf("task %s: %w", t.ID, e)
+			}
+		default:
+			return nil, fmt.Errorf("task %s: unknown kind %q", t.ID, t.Kind)
 		}
 		tasks = append(tasks, t)
 	}
@@ -469,8 +605,24 @@ func readTasks(p string) ([]task, error) {
 	return tasks, nil
 }
 func (r *runState) lane(ctx context.Context, lane int, j job) {
+	r.runAttempt(ctx, lane, j, nil)
+}
+
+func (r *runState) runAttempt(ctx context.Context, lane int, j job, invalidAnswers *rejectionStreak) (stats attemptStats) {
+	o, client := r.modelBackend(ctx)
+	backend := backendFrom(ctx)
 	ctx = context.WithValue(ctx, laneContextKey{}, lane)
+	ctx = newRequestChain(ctx)
+	var attemptCtx context.Context
+	if o.attemptTimeout > 0 {
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeoutCause(ctx, o.attemptTimeout, errAttemptTimeout)
+		defer cancel()
+		ctx = context.WithValue(attemptCtx, timedAttemptKey{}, true)
+	}
 	t := j.task
+	chainCtx := r.planChainContext(ctx, lane, t.ID, j.attempt)
+	defer r.closePlanContext(chainCtx)
 	r.mu.Lock()
 	if r.accepted[t.ID] {
 		r.mu.Unlock()
@@ -481,41 +633,57 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 	r.laneState(lane, "busy")
 	defer r.laneState(lane, "idle")
 	ctx = withMetricLaneState(ctx, func(state string) { r.laneState(lane, state) })
-	r.log(map[string]any{"event": "attempt_start", "lane": lane, "task": t.ID, "attempt": j.attempt})
+	r.logAttempt(ctx, map[string]any{"event": "attempt_start", "lane": lane, "task": t.ID, "attempt": j.attempt})
 	started := time.Now()
-	stats := attemptStats{Outcome: "turn_limit", started: started}
+	stats = attemptStats{ID: j.attempt, Outcome: "turn_limit", started: started, Duplicate: t.duplicateOf != ""}
+	var costs map[string]float64
+	if o.specRun != nil {
+		costs = map[string]float64{}
+		ctx = context.WithValue(ctx, attemptCostsKey{}, costs)
+	}
+	if backend != nil {
+		stats.Backend = backend.name
+		stats.Round, _ = ctx.Value(backendRoundKey{}).(int)
+	}
 	var toolStreak rejectionStreak
 	var watchdog *laneWatchdog
-	if r.opts.stallTimeout > 0 {
-		ctx, watchdog = startLaneWatchdog(ctx, r.opts.stallTimeout)
+	if o.stallTimeout > 0 {
+		ctx, watchdog = startLaneWatchdog(ctx, o.stallTimeout)
 	}
 	defer func() {
 		if watchdog != nil && watchdog.stop() {
 			stats.Outcome = "stall"
-			r.log(map[string]any{"event": "watchdog", "lane": lane, "task": t.ID, "attempt": j.attempt, "timeout_ms": r.opts.stallTimeout.Milliseconds()})
+			r.logAttempt(ctx, map[string]any{"event": "watchdog", "lane": lane, "task": t.ID, "attempt": j.attempt, "timeout_ms": o.stallTimeout.Milliseconds()})
+		}
+		if attemptCtx != nil && errors.Is(context.Cause(attemptCtx), errAttemptTimeout) {
+			stats.Outcome = "attempt_timeout"
 		}
 		stats.finished = time.Now()
 		stats.WallMS = stats.finished.Sub(started).Milliseconds()
 		r.mu.Lock()
 		r.attemptResults[t.ID] = append(r.attemptResults[t.ID], stats)
 		r.mu.Unlock()
-		r.log(map[string]any{"event": "attempt_end", "lane": lane, "task": t.ID, "attempt": j.attempt, "attempts_used": 1, "outcome": stats.Outcome, "failure_class": stats.Outcome, "turns": stats.Turns, "usage": stats.Usage, "cost": stats.Cost, "wall_ms": stats.WallMS, "lean_checks": stats.LeanChecks, "last_lean_outcome": stats.LastLeanOutcome})
+		outcome := stats.Outcome
+		if o.specRun != nil && failoverOutcome(outcome) {
+			outcome = "backend_failover"
+		}
+		r.logAttempt(ctx, map[string]any{"event": "attempt_end", "lane": lane, "task": t.ID, "attempt": j.attempt, "attempts_used": 1, "outcome": outcome, "failure_class": stats.Outcome, "turns": stats.Turns, "usage": stats.Usage, "cost": stats.Cost, "wall_ms": stats.WallMS, "lean_checks": stats.LeanChecks, "last_lean_outcome": stats.LastLeanOutcome, "verdict": stats.Verdict})
 	}()
 	defer func() { r.mu.Lock(); r.busy--; r.mu.Unlock() }()
-	if r.opts.boxRate > 0 && !r.reserve(0) {
+	if o.boxRate > 0 && !r.reserve(0) {
 		stats.Outcome = "budget"
 		return
 	}
-	transcriptDir := filepath.Join(r.opts.out, "transcripts", t.ID)
+	transcriptDir := filepath.Join(o.out, "transcripts", t.ID)
 	if e := os.MkdirAll(transcriptDir, 0755); e != nil {
 		stats.Outcome = "error"
-		r.log(map[string]any{"event": "error", "task": t.ID, "attempt": j.attempt, "error": "transcript: " + e.Error()})
+		r.logAttempt(ctx, map[string]any{"event": "error", "task": t.ID, "attempt": j.attempt, "error": "transcript: " + e.Error()})
 		return
 	}
 	transcriptFile, e := os.OpenFile(filepath.Join(transcriptDir, fmt.Sprintf("%d.jsonl.gz", j.attempt)), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if e != nil {
 		stats.Outcome = "error"
-		r.log(map[string]any{"event": "error", "task": t.ID, "attempt": j.attempt, "error": "transcript: " + e.Error()})
+		r.logAttempt(ctx, map[string]any{"event": "error", "task": t.ID, "attempt": j.attempt, "error": "transcript: " + e.Error()})
 		return
 	}
 	gz := gzip.NewWriter(transcriptFile)
@@ -526,7 +694,7 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 		}
 		if err != nil {
 			stats.Outcome = "error"
-			r.log(map[string]any{"event": "error", "task": t.ID, "attempt": j.attempt, "error": "transcript: " + err.Error()})
+			r.logAttempt(ctx, map[string]any{"event": "error", "task": t.ID, "attempt": j.attempt, "error": "transcript: " + err.Error()})
 		}
 	}()
 	writeTranscript := func(v any) bool {
@@ -534,35 +702,37 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 		if ok {
 			record["run"] = r.runID
 		}
-		value := redactValue(redactValue(v, r.secret), r.nodeSecret)
-		if r.client.plan != nil {
-			value = r.client.plan.auth.redact(value)
-		}
+		value := r.redact(v)
 		err := json.NewEncoder(gz).Encode(value)
 		if err == nil {
 			err = gz.Flush()
 		}
 		if err != nil {
 			stats.Outcome = "error"
-			r.log(map[string]any{"event": "error", "task": t.ID, "attempt": j.attempt, "error": "transcript: " + err.Error()})
+			r.logAttempt(ctx, map[string]any{"event": "error", "task": t.ID, "attempt": j.attempt, "error": "transcript: " + err.Error()})
 			return false
 		}
 		return true
 	}
 	f := NewFS(r.world)
-	target := path.Join("/work/tauceti", t.Path)
-	if e := f.Mkdir(path.Dir(target)); e != nil {
-		stats.Outcome = "error"
-		r.log(map[string]any{"event": "error", "lane": lane, "task": t.ID, "error": e.Error()})
-		return
+	if o.specRun != nil {
+		f.readOnly = o.specRun.spec.World.Access == "read_only"
 	}
-	if e := f.Write(target, t.File); e != nil {
-		stats.Outcome = "error"
-		r.log(map[string]any{"event": "error", "lane": lane, "task": t.ID, "error": e.Error()})
-		return
+	target := path.Join("/work/tauceti", t.Path)
+	if !t.isRead() {
+		if e := f.Mkdir(path.Dir(target)); e != nil {
+			stats.Outcome = "error"
+			r.logAttempt(ctx, map[string]any{"event": "error", "lane": lane, "task": t.ID, "error": e.Error()})
+			return
+		}
+		if e := f.Write(target, t.File); e != nil {
+			stats.Outcome = "error"
+			r.logAttempt(ctx, map[string]any{"event": "error", "lane": lane, "task": t.ID, "error": e.Error()})
+			return
+		}
 	}
 	sh := NewShell(f)
-	sh.leanTimeout = r.opts.leanTimeout
+	sh.leanTimeout = o.leanTimeout
 	defer func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -572,18 +742,51 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 			r.census[k] += v
 		}
 	}()
-	taskJSON, _ := json.Marshal(t)
-	prompt := systemPrompt
-	tools := toolSpecs
-	if r.opts.checkMode == "review" {
-		prompt = strings.Replace(prompt, "Fix Lean errors and region warnings.", "Treat review comments as suggestions, not Lean results.", 1)
-		prompt = strings.Replace(prompt, "When the proof is ready and lean_check accepts, call finish with status proved; if you cannot solve it, call finish with status stuck and explain the obstacle.", "Use lean_check for model review, then call finish with status proved when ready; Lean will check the proof later. If you cannot solve it, call finish with status stuck and explain the obstacle.", 1)
+	prompt, tools := systemPrompt, toolSpecs
+	maxTurns, maxTokens := o.maxTurns, o.maxTokens
+	var user string
+	if o.specRun != nil {
+		if t.isRead() {
+			overflow := o.specRun.spec.Prompt != nil && o.specRun.spec.Prompt.InlineOverflow == "truncate_tail"
+			t.specUser, t.inlineOmissions, e = t.specReadMessage(r.world, o.inlineMax, overflow)
+			if e != nil {
+				stats.Outcome = "error"
+				r.logAttempt(ctx, map[string]any{"event": "error", "task": t.ID, "error": e.Error()})
+				return
+			}
+		}
+		prompt, tools, user, maxTurns, maxTokens = o.specRun.assemble(t, o)
+		if t.isRead() {
+			sh.cwd = "/work"
+		}
+		if len(t.inlineOmissions) > 0 {
+			r.logAttempt(ctx, map[string]any{"event": "inline_truncated", "task": t.ID, "attempt": j.attempt, "omissions": t.inlineOmissions})
+		}
+	} else if t.isRead() {
+		sh.cwd = "/work"
+		prompt, tools = readSystemPrompt, readTools
+		user, e = t.readMessage(r.world, o.inlineMax)
+		if e != nil {
+			stats.Outcome = "error"
+			r.logAttempt(ctx, map[string]any{"event": "error", "lane": lane, "task": t.ID, "error": e.Error()})
+			return
+		}
+		if t.MaxTurns > 0 {
+			maxTurns = t.MaxTurns
+		}
+	} else {
+		taskJSON, _ := json.Marshal(t)
+		if o.checkMode == "review" {
+			prompt = strings.Replace(prompt, "Fix Lean errors and region warnings.", "Treat review comments as suggestions, not Lean results.", 1)
+			prompt = strings.Replace(prompt, "When the proof is ready and lean_check accepts, call finish with status proved; if you cannot solve it, call finish with status stuck and explain the obstacle.", "Use lean_check for model review, then call finish with status proved when ready; Lean will check the proof later. If you cannot solve it, call finish with status stuck and explain the obstacle.", 1)
+		}
+		if o.searchTool {
+			prompt += " For lemma search, place exact? or apply? at a goal in the assigned proof and call lean_search. It returns Lean suggestions in the file's current context; continue editing and use lean_check for acceptance."
+			tools = append(append([]any(nil), toolSpecs...), toolSpec("lean_search", "Run exact? or apply? in the assigned proof and return Lean diagnostics; does not accept the proof", map[string]any{"path": map[string]any{"type": "string"}}, nil))
+		}
+		user = "Change only the proof in this declaration. Task: " + string(taskJSON)
 	}
-	if r.opts.searchTool {
-		prompt += " For lemma search, place exact? or apply? at a goal in the assigned proof and call lean_search. It returns Lean suggestions in the file's current context; continue editing and use lean_check for acceptance."
-		tools = append(append([]any(nil), toolSpecs...), toolSpec("lean_search", "Run exact? or apply? in the assigned proof and return Lean diagnostics; does not accept the proof", map[string]any{"path": map[string]any{"type": "string"}}, nil))
-	}
-	messages := []Message{{Role: "system", Content: prompt}, {Role: "user", Content: "Change only the proof in this declaration. Task: " + string(taskJSON)}}
+	messages := []Message{{Role: "system", Content: prompt}, {Role: "user", Content: user}}
 	var promptEstimate promptTracker
 	for _, message := range messages {
 		if !writeTranscript(map[string]any{"type": "message", "turn": 0, "message": message}) {
@@ -597,6 +800,7 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 	var checkedText, checkedRegion string
 	var checkMu sync.Mutex
 	var shellCheckMu sync.Mutex
+	var reviewStop string
 	checkProof := func(ctx context.Context, dir, requested string) (string, string, string) {
 		checkMu.Lock()
 		defer checkMu.Unlock()
@@ -622,11 +826,12 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 			}
 			return err.Error(), outcome, class
 		}
-		if r.opts.checkMode == "review" {
+		if o.checkMode == "review" {
 			a, b, _ := proofRegion(t.File, t.Decl)
 			file := t.File[:a] + region + t.File[b:]
 			result, verdict, reviewErr := r.review(ctx, f, t, file, lane, j.attempt, turns, &totalUsage, &totalCost)
 			if reviewErr != nil {
+				reviewStop = backendReviewOutcome(reviewErr)
 				if errors.Is(reviewErr, context.DeadlineExceeded) {
 					return "Model review timed out; retry lean_check: " + reviewErr.Error(), "timeout", "timeout"
 				}
@@ -637,7 +842,7 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 		}
 		last, err = r.check(ctx, text, t.Decl)
 		if err != nil {
-			r.log(map[string]any{"event": "error", "task": t.ID, "attempt": j.attempt, "error": "Lean check: " + err.Error()})
+			r.logAttempt(ctx, map[string]any{"event": "error", "task": t.ID, "attempt": j.attempt, "error": "Lean check: " + err.Error()})
 			outcome = "error"
 			class = "error"
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -660,18 +865,20 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 		data, _ := json.Marshal(last)
 		return string(data), outcome, "ok"
 	}
-	sh.leanCheck = func(ctx context.Context, dir, requested string) (string, bool) {
-		shellCheckMu.Lock()
-		defer shellCheckMu.Unlock()
-		result, outcome, class := checkProof(ctx, dir, requested)
-		r.log(map[string]any{"event": "shell_lean_check", "outcome": outcome})
-		stats.LastLeanOutcome = outcome
-		stats.lastLeanAt = time.Now()
-		return result, class == "ok"
+	if !t.isRead() {
+		sh.leanCheck = func(ctx context.Context, dir, requested string) (string, bool) {
+			shellCheckMu.Lock()
+			defer shellCheckMu.Unlock()
+			result, outcome, class := checkProof(ctx, dir, requested)
+			r.logAttempt(ctx, map[string]any{"event": "shell_lean_check", "outcome": outcome})
+			stats.LastLeanOutcome = outcome
+			stats.lastLeanAt = time.Now()
+			return result, class == "ok"
+		}
 	}
 	badFinish := 0
 	lengthContinuations := 0
-	for turn := 1; turn <= r.opts.maxTurns; turn++ {
+	for turn := 1; turn <= maxTurns; turn++ {
 		turns = turn
 		stats.Turns = turn
 		if ctx.Err() != nil {
@@ -683,55 +890,75 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 			r.mu.Unlock()
 			return
 		}
-		peak := r.opts.peak()
-		if peak && !r.opts.allowPeak {
+		peak := o.peak()
+		if peak && !o.allowPeak {
 			stats.Outcome = "peak"
-			r.log(map[string]any{"event": "peak_gate", "state": "hold", "lane": lane, "task": t.ID, "attempt": j.attempt, "turn": turn})
+			r.logAttempt(ctx, map[string]any{"event": "peak_gate", "state": "hold", "lane": lane, "task": t.ID, "attempt": j.attempt, "turn": turn})
 			return
 		}
-		body := map[string]any{"model": r.opts.model, "messages": messages, "tools": tools, "tool_choice": "auto", "stream": true, "stream_options": map[string]any{"include_usage": true}, "max_tokens": r.opts.maxTokens, "temperature": 1.0, "top_p": 1.0}
-		if r.opts.effort != "" {
-			body["reasoning_effort"] = r.opts.effort
-			if !isDeepSeek(r.opts.baseURL) {
-				body["chat_template_kwargs"] = map[string]any{"reasoning_effort": r.opts.effort}
+		body := map[string]any{"model": o.model, "messages": messages, "tools": tools, "tool_choice": "auto", "stream": true, "stream_options": map[string]any{"include_usage": true}, "max_tokens": maxTokens, "temperature": 1.0, "top_p": 1.0}
+		if o.effort != "" {
+			body["reasoning_effort"] = o.effort
+			if !isDeepSeek(o.baseURL) {
+				body["chat_template_kwargs"] = map[string]any{"reasoning_effort": o.effort}
 			}
 		}
 		r.laneState(lane, "waiting_model")
-		if r.admission != nil {
-			select {
-			case r.admission <- struct{}{}:
-			case <-ctx.Done():
+		var comp completion
+		var admission admissionResult
+		var cost float64
+		start := time.Now()
+		if o.specRun != nil {
+			requestCtx := r.planChainContext(ctx, lane, t.ID, j.attempt)
+			comp, admission, cost, e = r.specModelRequest(requestCtx, body, &promptEstimate, o.prices(), peak, lane, t.ID, j.attempt, turn, 0)
+			r.laneState(lane, "busy")
+		} else {
+			r.laneState(lane, "waiting_model")
+			if r.admission != nil {
+				resume := func() {}
+				if o.provider == "sail" && o.sailTier == "flex" {
+					resume = pauseLaneWatchdog(ctx)
+				}
+				select {
+				case r.admission <- struct{}{}:
+					resume()
+				case <-ctx.Done():
+					resume()
+					stats.Outcome = "error"
+					return
+				}
+			}
+			estimateBody := any(body)
+			if client.plan != nil || o.provider == "sail" && o.sailTier == "flex" {
+				estimateBody = planEstimateBody(body)
+			}
+			raw, _ := json.Marshal(estimateBody)
+			estimate := o.prices().cost(Usage{PromptCacheMiss: int64(len(raw)), Completion: int64(maxTokens)}, peak)
+			if budgetErr := r.reserveModel(ctx, estimate); budgetErr != nil {
+				if r.admission != nil {
+					<-r.admission
+				}
 				stats.Outcome = "error"
+				if errors.Is(budgetErr, errBackendBudget) || errors.Is(budgetErr, errRunBudget) {
+					stats.Outcome = "budget"
+					detail := "budget gate"
+					if backend != nil {
+						stats.Outcome, detail = "backend_budget", budgetErr.Error()
+					}
+					r.logAttempt(ctx, map[string]any{"event": "budget_gate", "lane": lane, "task": t.ID, "attempt": j.attempt, "turn": turn, "error": detail})
+				}
 				return
 			}
-		}
-		estimateBody := any(body)
-		if r.client.plan != nil {
-			estimateBody = planEstimateBody(body)
-		}
-		raw, _ := json.Marshal(estimateBody)
-		estimate := r.opts.prices().cost(Usage{PromptCacheMiss: int64(len(raw)), Completion: int64(r.opts.maxTokens)}, peak)
-		if !r.reserve(estimate) {
+			start = time.Now()
+			requestCtx := r.retryChargeContext(ctx, o.prices(), peak, estimate)
+			requestCtx = r.planChainContext(requestCtx, lane, t.ID, j.attempt)
+			comp, admission, e = r.modelRequestTracked(r.observeHTTP(requestCtx, lane, t.ID, j.attempt, turn, 0), body, &promptEstimate, func() bool { return o.boxRate == 0 || r.reserve(0) })
 			if r.admission != nil {
 				<-r.admission
 			}
-			stats.Outcome = "budget"
-			r.log(map[string]any{"event": "budget_gate", "lane": lane, "task": t.ID, "attempt": j.attempt, "turn": turn, "error": "budget gate"})
-			return
+			r.laneState(lane, "busy")
+			cost = r.finishModelRequest(ctx, &comp, e, o.prices(), peak, estimate)
 		}
-		start := time.Now()
-		comp, admission, e := r.modelRequestTracked(r.observeHTTP(ctx, lane, t.ID, j.attempt, turn, 0), body, &promptEstimate, func() bool { return r.opts.boxRate == 0 || r.reserve(0) })
-		if r.admission != nil {
-			<-r.admission
-		}
-		r.laneState(lane, "busy")
-		cost := r.opts.prices().cost(comp.Usage, peak)
-		// A truncated stream can consume billable tokens without a usage event.
-		// Reserve the full estimate rather than silently losing that spend.
-		if e != nil && comp.Streamed && comp.Usage == (Usage{}) {
-			cost = estimate
-		}
-		r.settle(estimate, comp.Usage, cost)
 		totalUsage.Prompt += comp.Usage.Prompt
 		totalUsage.Details.Reasoning += comp.Usage.Details.Reasoning
 		totalUsage.PromptCacheHit += comp.Usage.PromptCacheHit
@@ -740,13 +967,14 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 		totalCost += cost
 		stats.Usage = totalUsage
 		stats.Cost = totalCost
-		entry := map[string]any{"event": "request", "provider": r.opts.provider, "tier": r.opts.sailTier, "lane": lane, "task": t.ID, "attempt": j.attempt, "turn": turn, "usage": comp.Usage, "cost": cost, "latency_ms": comp.TotalMS, "first_token_ms": comp.FirstTokenMS, "http_status": comp.HTTPStatus, "retry_count": comp.RetryCount, "retry_reasons": comp.RetryReasons, "connection_id": comp.ConnectionID, "connection_ids": comp.ConnectionIDs, "connection_reused": comp.ConnectionReused, "bytes_sent": comp.BytesSent, "bytes_received": comp.BytesReceived, "finish_reason": comp.Finish, "tool_calls": len(comp.Message.ToolCalls)}
+		entry := map[string]any{"event": "request", "provider": o.provider, "lane": lane, "task": t.ID, "attempt": j.attempt, "turn": turn, "usage": comp.Usage, "cost": cost, "latency_ms": comp.TotalMS, "first_token_ms": comp.FirstTokenMS, "http_status": comp.HTTPStatus, "retry_count": comp.RetryCount, "retry_reasons": comp.RetryReasons, "connection_id": comp.ConnectionID, "connection_ids": comp.ConnectionIDs, "connection_reused": comp.ConnectionReused, "bytes_sent": comp.BytesSent, "bytes_received": comp.BytesReceived, "finish_reason": comp.Finish, "tool_calls": len(comp.Message.ToolCalls)}
 		admission.addTo(entry)
-		if r.client.plan != nil {
-			entry["api_equivalent_usd"] = cost
-			if comp.PlanIncludeDropped {
-				r.log(map[string]any{"event": "plan_include_dropped", "lane": lane, "task": t.ID, "turn": turn})
-			}
+		if o.provider == "sail" {
+			entry["tier"] = o.sailTier
+			addFlexJournal(entry, comp)
+		}
+		if client.plan != nil {
+			r.addPlanJournal(entry, comp, lane, t.ID, turn)
 		}
 		denom := comp.Usage.PromptCacheHit + comp.Usage.PromptCacheMiss
 		if denom > 0 {
@@ -755,7 +983,7 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 		if e != nil {
 			stats.Outcome = "error"
 			var he *planHTTPError
-			if errors.As(e, &he) && (he.status == 403 || he.status == 503) {
+			if backend == nil && errors.As(e, &he) && (he.status == 403 || he.status == 503) {
 				r.mu.Lock()
 				if r.planFatal == nil {
 					r.planFatal = e
@@ -763,13 +991,20 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 				r.mu.Unlock()
 				r.drain()
 			}
-			if errors.Is(e, errPlanLimit) {
+			if backend != nil && ctx.Err() == nil && transientModelFailure(comp, e) {
+				stats.Outcome = "backend_unavailable"
+			}
+			if backend == nil && errors.Is(e, errPlanLimit) {
 				stats.Outcome = "plan_limit"
 				r.drain()
-				r.log(map[string]any{"event": "plan_limit", "lane": lane, "task": t.ID})
+				r.logAttempt(ctx, map[string]any{"event": "plan_limit", "lane": lane, "task": t.ID})
 			}
 			if errors.Is(e, errBoxBudget) {
 				stats.Outcome = "budget"
+			}
+			if backend != nil && (errors.Is(e, errBackendBudget) || errors.Is(e, errRunBudget)) {
+				stats.Outcome = "backend_budget"
+				r.logAttempt(ctx, map[string]any{"event": "budget_gate", "lane": lane, "task": t.ID, "attempt": j.attempt, "turn": turn, "error": e.Error()})
 			}
 			if ctx.Err() != nil {
 				r.mu.Lock()
@@ -779,11 +1014,11 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 				r.mu.Unlock()
 			}
 			entry["error"] = e.Error()
-			r.log(entry)
+			r.logAttempt(ctx, entry)
 			writeTranscript(map[string]any{"type": "completion", "turn": turn, "message": comp.Message, "usage": comp.Usage, "cost": cost, "error": e.Error()})
 			return
 		}
-		r.log(entry)
+		r.logAttempt(ctx, entry)
 		if !writeTranscript(map[string]any{"type": "completion", "turn": turn, "message": comp.Message, "usage": comp.Usage, "cost": cost, "finish_reason": comp.Finish}) {
 			return
 		}
@@ -800,6 +1035,9 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 				{Role: "assistant", Content: "My previous response was cut off.", Reasoning: "I will continue with a smaller step."},
 				{Role: "user", Content: "Your last response reached the output limit and was discarded. Continue from the existing files and tool results. Take a small step and call a tool; if blocked, call finish with status stuck."},
 			}
+			if t.isRead() {
+				continuation[1].Content = "Your last response reached the output limit and was discarded. Continue from the earlier messages and keep your next tool call or answer short."
+			}
 			for _, message := range continuation {
 				if !writeTranscript(map[string]any{"type": "message", "turn": turn, "message": message}) {
 					return
@@ -814,9 +1052,12 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 			return
 		}
 		for _, call := range comp.Message.ToolCalls {
-			if r.opts.boxRate > 0 && !r.reserve(0) {
+			if ctx.Err() != nil {
+				return
+			}
+			if o.boxRate > 0 && !r.reserve(0) {
 				stats.Outcome = "budget"
-				r.log(map[string]any{"event": "budget_gate", "lane": lane, "task": t.ID, "attempt": j.attempt, "turn": turn, "error": "budget gate"})
+				r.logAttempt(ctx, map[string]any{"event": "budget_gate", "lane": lane, "task": t.ID, "attempt": j.attempt, "turn": turn, "error": "budget gate"})
 				return
 			}
 			r.laneState(lane, "waiting_tool")
@@ -836,7 +1077,84 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 				Status  string `json:"status"`
 				Summary string `json:"summary"`
 			}
-			if e = json.Unmarshal([]byte(call.Function.Arguments), &a); e != nil {
+			if o.specRun != nil && !allowedProfileTool(tools, call.Function.Name) {
+				result, class = "unknown tool", "not_found"
+			} else if t.isRead() && oneOf(call.Function.Name, "submit_answer", "submit") {
+				schema := t.readSchema
+				if o.specRun != nil {
+					schema = nil
+				}
+
+				answer, fingerprint, err := submitReadAnswer(schema, call.Function.Arguments)
+				var verified verification
+				if err == nil && o.specRun != nil {
+					verified = r.verifySubmission(ctx, f, t, string(answer), nil, lane, j.attempt, turn, &totalUsage, &totalCost)
+					if verified.Reject == "fail" {
+						stats.Outcome, done = "verifier_rejected", true
+						result = verified.Feedback
+					} else if verified.Reject == "feedback" {
+						err = errors.New(verified.Feedback)
+						value, _ := decodeReadJSON(answer)
+						raw, _ := json.Marshal(canonicalReadValue(value))
+						fingerprint = digest(string(raw))
+					}
+					stats.Usage, stats.Cost = totalUsage, totalCost
+				}
+				if done {
+					class = "verifier_rejected"
+				} else if err != nil {
+					result, class = err.Error(), "invalid_answer"
+					if invalidAnswers == nil {
+						invalidAnswers = &rejectionStreak{}
+					}
+					n := invalidAnswers.record(fingerprint)
+					r.logAttempt(ctx, map[string]any{"event": "answer_invalid", "task": t.ID, "attempt": j.attempt, "turn": turn, "fingerprint": fingerprint, "count": n})
+					warn, stop := 2, 3
+					if o.specRun != nil {
+						warn, stop = o.rejectionWarn, o.rejectionStop
+					}
+					if n == warn {
+						result += "\nRepeated identical submission: revise the answer."
+					}
+					if n >= stop {
+						stats.Outcome, done = "stuck_rejection", true
+						r.logAttempt(ctx, map[string]any{"event": "stuck_rejection", "lane": lane, "task": t.ID, "attempt": j.attempt, "class": class, "count": n, "last_message": truncateBytes(result)})
+					}
+				} else {
+					row := readAnswer{ID: t.ID, Provider: o.provider, Model: o.model, Answer: answer, Turns: turn, Usage: totalUsage, USD: totalCost, APIEquivalentUSD: totalCost}
+					row.Backend = stats.Backend
+					row.Verdict, row.Verifiers = "schema_valid", verified.Verdicts
+					if o.specRun != nil {
+						row.Verdict = verified.kind()
+					}
+					stats.Verdict = row.Verdict
+					if o.provider == "openai-plan" {
+						row.USD = 0
+					}
+					if backend != nil && backend.spec != nil {
+						row.USD, row.APIEquivalentUSD = costs["metered"], costs["plan"]
+					}
+					if o.boxRate > 0 && o.provider != "openai-plan" {
+						row.USD, row.APIEquivalentUSD = 0, totalUsage.Cost(false)
+					}
+					if t.duplicateOf != "" {
+						err = r.writeDuplicate(t, stats, row.Verdict, string(answer))
+						stats.Outcome = "accepted"
+						if err != nil {
+							stats.Outcome = "error"
+						}
+					} else {
+						stats.Outcome, err = r.acceptRead(row)
+					}
+					result, done = stats.Outcome, true
+					if err != nil {
+						class = "error"
+						r.logAttempt(ctx, map[string]any{"event": "error", "lane": lane, "task": t.ID, "attempt": j.attempt, "error": "write answer: " + err.Error()})
+					}
+				}
+			} else if t.isRead() && call.Function.Name != "bash" {
+				result, class = "unknown tool", "not_found"
+			} else if e = json.Unmarshal([]byte(call.Function.Arguments), &a); e != nil {
 				result = "invalid tool arguments"
 				class = "error"
 			} else {
@@ -877,7 +1195,7 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 				case "lean_check":
 					result, leanOutcome, class = checkProof(ctx, sh.cwd, a.Path)
 				case "lean_search":
-					if !r.opts.searchTool {
+					if !o.searchTool {
 						result, class = "unknown tool", "not_found"
 						break
 					}
@@ -909,14 +1227,51 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 					}
 					data, _ := json.Marshal(found)
 					result = string(data)
-				case "finish":
+				case "finish", "submit":
 					if a.Status == "stuck" {
 						result = "stopped"
 						stats.Outcome = "stuck"
 						done = true
 					} else if a.Status != "proved" {
 						result = "status must be proved or stuck"
-					} else if r.opts.checkMode == "review" {
+					} else if o.specRun != nil {
+						v, _ := f.Read(target)
+						text, region, ve := validateProof(t.File, v, t.Decl)
+						if ve != nil {
+							result, class = ve.Error(), "refused"
+							break
+						}
+						check := func() (bool, string) {
+							if last.Accepted && text == checkedText && region == checkedRegion {
+								return true, ""
+							}
+							message, _, _ := checkProof(ctx, sh.cwd, "")
+							return last.Accepted, message
+						}
+						verified := r.verifySubmission(ctx, f, t, v, check, lane, j.attempt, turn, &totalUsage, &totalCost)
+						stats.Usage, stats.Cost = totalUsage, totalCost
+						switch verified.Reject {
+						case "feedback":
+							result, class = verified.Feedback, "verifier_rejected"
+						case "fail":
+							result, class = verified.Feedback, "verifier_rejected"
+							stats.Outcome, done = "verifier_rejected", true
+						default:
+							stats.Verdict = verified.kind()
+							if t.duplicateOf != "" {
+								stats.Outcome = "accepted"
+								if err := r.writeDuplicate(t, stats, stats.Verdict, region); err != nil {
+									stats.Outcome = "error"
+									result = err.Error()
+								}
+							} else if stats.Verdict == "kernel_checked" {
+								stats.Outcome = r.acceptVerified(t, j.attempt, turns, totalUsage, totalCost, region, last, a.Summary, verified.Verdicts)
+							} else {
+								stats.Outcome = r.acceptProvisional(t, j.attempt, turns, v, region, a.Summary, verified)
+							}
+							result, done = stats.Outcome, true
+						}
+					} else if o.checkMode == "review" {
 						v, _ := f.Read(target)
 						text, region, ve := validateProof(t.File, v, t.Decl)
 						if ve != nil {
@@ -929,6 +1284,7 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 						if text != checkedText || region != checkedRegion {
 							_, verdict, ve = r.review(ctx, f, t, v, lane, j.attempt, turns, &totalUsage, &totalCost)
 							if ve != nil {
+								reviewStop = backendReviewOutcome(ve)
 								result, class = ve.Error(), "error"
 								if errors.Is(ve, context.DeadlineExceeded) {
 									result, class = "Model review timed out; retry finish: "+ve.Error(), "timeout"
@@ -965,12 +1321,17 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 						} else {
 							result = "accepted"
 							done = true
+							stats.Verdict = "kernel_checked"
 							stats.Outcome = r.accept(t, j.attempt, turns, totalUsage, totalCost, region, last, a.Summary)
 						}
 					}
 				default:
 					result = "unknown tool"
 				}
+			}
+			if reviewStop != "" {
+				stats.Outcome, done = reviewStop, true
+				stats.Usage, stats.Cost = totalUsage, totalCost
 			}
 			if call.Function.Name == "lean_check" {
 				stats.LastLeanOutcome = leanOutcome
@@ -985,12 +1346,12 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 			if (call.Function.Name == "edit_file" || call.Function.Name == "lean_check" || call.Function.Name == "lean_search") && (class == "not_found" || class == "refused" || (call.Function.Name == "edit_file" && class == "error")) {
 				key := call.Function.Name + ":" + result
 				n := toolStreak.record(key)
-				if r.opts.rejectionWarn > 0 && n == r.opts.rejectionWarn {
+				if o.rejectionWarn > 0 && n == o.rejectionWarn {
 					result += "\nRepeated identical tool error: correct the arguments or finish with status stuck."
 				}
-				if r.opts.rejectionStop > 0 && n >= r.opts.rejectionStop {
+				if o.rejectionStop > 0 && n >= o.rejectionStop {
 					stats.Outcome, done = "stuck_rejection", true
-					r.log(map[string]any{"event": "stuck_rejection", "lane": lane, "task": t.ID, "attempt": j.attempt, "class": call.Function.Name + ":" + class, "count": n, "last_message": truncateBytes(result)})
+					r.logAttempt(ctx, map[string]any{"event": "stuck_rejection", "lane": lane, "task": t.ID, "attempt": j.attempt, "class": call.Function.Name + ":" + class, "count": n, "last_message": truncateBytes(result)})
 				}
 			} else if class == "ok" && (call.Function.Name == "edit_file" || call.Function.Name == "lean_check" || call.Function.Name == "lean_search") {
 				toolStreak.record("")
@@ -1008,7 +1369,7 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 				entry["client_cache_hit"] = last.ClientCacheHit
 				entry["slot"] = last.Slot
 			}
-			r.log(entry)
+			r.logAttempt(ctx, entry)
 			r.laneState(lane, "busy")
 			laneProgress(ctx)
 			toolMessage := Message{Role: "tool", ToolCallID: call.ID, Content: result}
@@ -1021,8 +1382,13 @@ func (r *runState) lane(ctx context.Context, lane int, j job) {
 			}
 		}
 	}
+	return
 }
 func (r *runState) accept(t task, attempt, turn int, u Usage, cost float64, region string, check checkResult, summary string) string {
+	return r.acceptVerified(t, attempt, turn, u, cost, region, check, summary, nil)
+}
+
+func (r *runState) acceptVerified(t task, attempt, turn int, u Usage, cost float64, region string, check checkResult, summary string, verdicts []stageVerdict) string {
 	r.mu.Lock()
 	var packetErr error
 	defer func() {
@@ -1044,10 +1410,27 @@ func (r *runState) accept(t task, attempt, turn int, u Usage, cost float64, regi
 		packetErr = e
 		return "error"
 	}
-	meta, _ := json.MarshalIndent(map[string]any{"attempt": attempt, "turns": turn, "usage": u, "cost": cost, "summary": summary}, "", "  ")
+	meta, _ := json.MarshalIndent(map[string]any{"attempt": attempt, "turns": turn, "usage": u, "cost": cost, "summary": summary, "verdict": "kernel_checked"}, "", "  ")
 	checkJSON, _ := json.MarshalIndent(check, "", "  ")
-	for name, data := range map[string]string{"decl.lean": region, "file.lean": t.File[:a] + region + t.File[b:], "check.json": string(checkJSON) + "\n", "meta.json": string(meta) + "\n"} {
-		if e = os.WriteFile(filepath.Join(dir, name), []byte(data), 0644); e != nil {
+	if len(verdicts) > 0 {
+		data, _ := json.MarshalIndent(verdicts, "", "  ")
+		if e = writeAtomic(filepath.Join(dir, "verifiers.json"), append(data, '\n')); e != nil {
+			packetErr = e
+			return "error"
+		}
+	}
+	for _, output := range []struct {
+		name string
+		data []byte
+	}{
+		{"decl.lean", []byte(region)}, {"file.lean", []byte(t.File[:a] + region + t.File[b:])}, {"check.json", append(checkJSON, '\n')}, {"meta.json", append(meta, '\n')},
+	} {
+		if r.opts.specRun == nil {
+			e = os.WriteFile(filepath.Join(dir, output.name), output.data, 0644)
+		} else {
+			e = writeAtomic(filepath.Join(dir, output.name), output.data)
+		}
+		if e != nil {
 			packetErr = e
 			return "error"
 		}
@@ -1090,7 +1473,7 @@ func (r *runState) status(total int, print bool) {
 	for _, k := range keys {
 		top = append(top, fmt.Sprintf("%s:%d", k, census[k]))
 	}
-	value := map[string]any{"health": r.client.health.status(time.Now()), "busy": busy, "accepted": accepted, "total": total, "spent": spent, "cache_hit_percent": hit, "connections": r.client.connectionCount(), "census": top, "draining": r.isDrained(), "updated_at": timestamp()}
+	value := map[string]any{"health": r.client.health.status(time.Now()), "busy": busy, "accepted": accepted, "total": total, "spent": spent, "cache_hit_percent": hit, "connections": r.connectionCount(), "census": top, "draining": r.isDrained(), "updated_at": timestamp()}
 	if r.opts.boxRate > 0 {
 		value["reviewer_usage"] = reviewer
 		value["reviewer_deepseek_equivalent_usd"] = reviewer.Cost(false)
@@ -1106,12 +1489,17 @@ func (r *runState) status(total int, print bool) {
 		fmt.Fprintf(os.Stderr, "box $%.6f vs DeepSeek-equivalent $%.6f (reviewer $%.6f; %d input, %d output tokens)\n", time.Since(r.started).Seconds()*r.opts.boxRate/3600, u.Cost(false), reviewer.Cost(false), reviewer.PromptCacheHit+reviewer.PromptCacheMiss, reviewer.Completion)
 	}
 	if print {
-		fmt.Fprintf(os.Stderr, "lanes %d accepted %d/%d $%.4f cache %.1f%% connections %d census %s\n", busy, accepted, total, spent, hit, r.client.connectionCount(), strings.Join(top, ","))
+		fmt.Fprintf(os.Stderr, "lanes %d accepted %d/%d $%.4f cache %.1f%% connections %d census %s\n", busy, accepted, total, spent, hit, r.connectionCount(), strings.Join(top, ","))
 	}
 }
 func runCommand(ctx context.Context, o runOptions) error {
 	if o.provider == "" {
 		o.provider = "deepseek"
+	}
+	// Older journals can contain an empty effort in their resume signature;
+	// the plan client already treats that value as low.
+	if o.provider == "openai-plan" && o.effort == "" && o.resume == "" {
+		o.effort = "low"
 	}
 	if o.sailTier == "" {
 		o.sailTier = "balanced"
@@ -1121,6 +1509,9 @@ func runCommand(ctx context.Context, o runOptions) error {
 	}
 	if o.leanTimeout == 0 {
 		o.leanTimeout = defaultLeanTimeout
+	}
+	if o.followupTokenTimeout == 0 {
+		o.followupTokenTimeout = 3 * time.Minute
 	}
 	if o.resume != "" {
 		if o.out != "" {
@@ -1132,20 +1523,40 @@ func runCommand(ctx context.Context, o runOptions) error {
 		}
 		o.out = o.resume
 	}
-	if o.tasks == "" || o.image == "" || o.out == "" || o.lanes < 1 || o.attempts < 1 || o.maxTurns < 1 || o.maxTokens < 1 || o.budget <= 0 {
-		return fmt.Errorf("run requires tasks, image, out, positive lanes, attempts, turns, tokens and budget")
+	if o.tasks == "" || o.image == "" || o.out == "" || o.lanes < 1 || o.attempts < 1 || o.maxTurns < 1 || o.maxTokens < 1 || o.budget < 0 || (o.specRun == nil && o.budget == 0 && o.backendsFile == "" && (o.prices() != (tokenPrices{}) || o.boxRate > 0)) {
+		return fmt.Errorf("run requires tasks, image, out, positive lanes, attempts, turns and tokens, and a positive budget for paid inference")
 	}
-	if o.checkMode == "" {
-		o.checkMode = "lean"
+	if o.backendsFile == "" && !validReasoningEffort(o.provider, o.effort) {
+		return fmt.Errorf("invalid reasoning effort")
 	}
-	if o.provider == "openai-plan" && o.checkMode == "review" {
-		return fmt.Errorf("openai-plan does not support model review (--check-mode review)")
+	var tasks []task
+	var e error
+	if o.specRun != nil {
+		if err := o.specRun.prepare(o); err != nil {
+			return err
+		}
+		tasks = o.specRun.tasks
+	} else {
+		tasks, e = readTasks(o.tasks)
+		if e != nil {
+			return e
+		}
+		if err := runTaskMode(&o, tasks); err != nil {
+			return err
+		}
 	}
-	if o.checkMode != "lean" && o.checkMode != "review" {
-		return fmt.Errorf("invalid --check-mode")
+	if o.inlineMax == 0 {
+		o.inlineMax = defaultInlineMax
 	}
-	if o.checkMode == "review" && (o.searchTool || o.ssh != "") {
-		return fmt.Errorf("review mode cannot use --search-tool or --lean-ssh")
+	if o.inlineMax < 0 || o.canary < 0 {
+		return fmt.Errorf("inline byte limit and canary must be nonnegative")
+	}
+	if o.canary > 0 && o.canary < len(tasks) {
+		tasks = tasks[:o.canary]
+	}
+	hasReads := false
+	for _, t := range tasks {
+		hasReads = hasReads || t.isRead()
 	}
 	if o.reviewMaxTurns == 0 {
 		o.reviewMaxTurns = 8
@@ -1162,15 +1573,31 @@ func runCommand(ctx context.Context, o runOptions) error {
 	if o.maxInflight < 1 || math.IsNaN(o.boxRate) || math.IsInf(o.boxRate, 0) || o.boxRate < 0 || math.IsNaN(o.budget) || math.IsInf(o.budget, 0) {
 		return fmt.Errorf("invalid inflight limit or budget rate")
 	}
-	if o.firstTokenTimeout < 0 || o.streamIdleTimeout < 0 || o.stallTimeout < 0 || o.leanTimeout < 0 {
+	if o.firstTokenTimeout < 0 || o.followupTokenTimeout < 0 || o.attemptTimeout < 0 || o.streamIdleTimeout < 0 || o.stallTimeout < 0 || o.leanTimeout < 0 {
 		return fmt.Errorf("timeouts must be positive")
 	}
-	if o.effort != "" && o.effort != "low" && o.effort != "high" && o.effort != "max" {
-		return fmt.Errorf("invalid reasoning effort")
+	var backends []*runBackend
+	if o.specRun != nil {
+		backends, e = o.specRun.spec.buildBackends(o)
+		if e != nil {
+			return e
+		}
+		if err := o.specRun.preflight(o, backends, false); err != nil {
+			return err
+		}
+		tasks = o.specRun.tasks
+	} else if o.backendsFile != "" {
+		if o.boxRate > 0 {
+			return fmt.Errorf("--box-usd-per-hour applies to single-backend runs")
+		}
+		backends, o.backendsHash, e = loadBackends(o)
+		if e != nil {
+			return e
+		}
 	}
 	var nodeSecret string
 	if o.nodeSecretFile == "" {
-		if o.nodeHTTP == nil && o.checkMode != "review" {
+		if o.nodeHTTP == nil && o.checkMode == "lean" {
 			return fmt.Errorf("run requires --node-secret-file")
 		}
 	} else {
@@ -1183,28 +1610,43 @@ func runCommand(ctx context.Context, o runOptions) error {
 			return fmt.Errorf("node secret must be at least 32 bytes")
 		}
 	}
-	tasks, e := readTasks(o.tasks)
-	if e != nil {
-		return e
-	}
-	w, e := LoadWorld(o.image)
-	if e != nil {
-		return e
-	}
-	var key []byte
-	if o.keyFile != "" {
-		key, e = os.ReadFile(o.keyFile)
-		if e != nil && (o.provider == "sail" || isDeepSeek(o.baseURL) || !os.IsNotExist(e)) {
-			return fmt.Errorf("read API key: %w", e)
+	var w *World
+	if o.specRun != nil {
+		w = o.specRun.world
+	} else {
+		w, e = LoadWorld(o.image)
+		if e != nil {
+			return e
 		}
 	}
-	if (o.provider == "sail" || isDeepSeek(o.baseURL)) && strings.TrimSpace(string(key)) == "" {
-		return fmt.Errorf("empty API key")
+	var key string
+	if len(backends) == 0 {
+		key, e = readModelKey(o)
+		if e != nil {
+			return e
+		}
 	}
 	if e = os.MkdirAll(o.out, 0755); e != nil {
 		return e
 	}
-	if o.checkMode == "review" && o.resume == "" {
+	if o.specRun != nil {
+		lock, err := lockSpecRun(o.out)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if o.resume == "" {
+			if _, err := os.Stat(filepath.Join(o.out, "journal.jsonl")); err == nil {
+				return fmt.Errorf("run directory already contains a journal; use agentos resume %s", o.out)
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+			if err := o.specRun.save(o.out); err != nil {
+				return err
+			}
+		}
+	}
+	if o.specRun == nil && o.checkMode == "review" && o.resume == "" {
 		if info, err := os.Stat(filepath.Join(o.out, "journal.jsonl")); err == nil && info.Size() > 0 {
 			return fmt.Errorf("review mode requires a fresh output directory")
 		} else if err != nil && !os.IsNotExist(err) {
@@ -1266,18 +1708,50 @@ func runCommand(ctx context.Context, o runOptions) error {
 			return err
 		}
 	}
-	r := &runState{metrics: metrics, started: runStart, admission: make(chan struct{}, o.maxInflight), drained: make(chan struct{}), runID: newRunID(), secret: strings.TrimSpace(string(key)), nodeSecret: nodeSecret, attemptResults: map[string][]attemptStats{}, opts: o, world: w, client: newModelClient(o.baseURL, strings.TrimSpace(string(key)), o.maxInflight), journal: journal, accepted: map[string]bool{}, cancel: map[string]context.CancelFunc{}, census: map[string]int{}, checks: map[string]*checkWait{}}
+	r := &runState{metrics: metrics, started: runStart, admission: make(chan struct{}, o.maxInflight), drained: make(chan struct{}), runID: newRunID(), secret: key, nodeSecret: nodeSecret, attemptResults: map[string][]attemptStats{}, opts: o, world: w, client: newModelClient(o.baseURL, key, o.maxInflight), journal: journal, accepted: map[string]bool{}, cancel: map[string]context.CancelFunc{}, census: map[string]int{}, checks: map[string]*checkWait{}}
 	if previous != nil {
 		r.runID, r.started, r.spent, r.usage, r.reviewerUsage = previous.runID, previous.started, previous.spent, previous.usage, previous.reviewerUsage
 		r.attemptResults, r.accepted = previous.results, previous.accepted
-		for _, v := range previous.httpInterrupted {
-			v["event"], v["phase"], v["outcome"] = "http_attempt", "end", "unknown_crash"
-			v["end"], v["status"], v["bytes_sent"], v["bytes_received"] = nil, nil, nil, nil
-			r.log(v)
+		if o.specRun != nil {
+			for _, t := range tasks {
+				if !t.isRead() && !r.accepted[t.ID] && completeProofPacket(o.out, t.ID) {
+					r.accepted[t.ID] = true
+				}
+			}
 		}
-		for _, j := range previous.interrupted {
-			r.log(map[string]any{"event": "attempt_interrupted", "task": j.task.ID, "attempt": j.attempt})
+	}
+	if hasReads {
+		answerName := "answers.jsonl"
+		if o.specRun != nil {
+			answerName = o.specRun.answerFile()
 		}
+		if err := os.MkdirAll(filepath.Join(o.out, filepath.Dir(answerName)), 0700); err != nil {
+			return err
+		}
+		if previous != nil {
+			rows, err := readAnswersFile(o.out, answerName, true)
+			if err != nil {
+				return err
+			}
+			for _, t := range tasks {
+				if t.isRead() {
+					if rows[t.ID].ID != "" {
+						r.accepted[t.ID] = true
+					} else {
+						delete(r.accepted, t.ID)
+					}
+				}
+			}
+		}
+		mode := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		if previous == nil {
+			mode |= os.O_EXCL
+		}
+		r.answers, e = os.OpenFile(filepath.Join(o.out, answerName), mode, 0600)
+		if e != nil {
+			return fmt.Errorf("open answers: %w", e)
+		}
+		defer r.answers.Close()
 	}
 	if o.metricsAddr == "" {
 		r.metrics = nil
@@ -1294,6 +1768,57 @@ func runCommand(ctx context.Context, o runOptions) error {
 	r.client.metrics = r.metrics
 	metrics.set("agentos_inflight_cap", float64(o.maxInflight))
 	metrics.set("agentos_run_info", 1, "run", r.runID, "binary", binaryCommit, "check_mode", o.checkMode)
+	if len(backends) > 0 {
+		r.backends = backends
+		r.backendChanged = make(chan struct{})
+		r.taskStops = make(map[string]string)
+		for _, b := range backends {
+			if err := b.initialize(r); err != nil {
+				return fmt.Errorf("backend %q: %w", b.name, err)
+			}
+			if o.metricsAddr != "" && o.modelHTTP == nil {
+				instrumentConnections(b.client.client, metrics)
+			}
+		}
+		r.client = backends[0].client
+	} else {
+		if o.provider == "sail" && o.sailTier == "flex" && o.maxInflight > 200 {
+			fmt.Fprintf(os.Stderr, "warning: --max-inflight (%d) exceeds 200 for Sail Flex\n", o.maxInflight)
+		}
+		r.client.configure(o)
+		if o.modelHTTP != nil {
+			r.client.client = o.modelHTTP
+		}
+		if err := r.client.configurePlan(o); err != nil {
+			return err
+		}
+		if r.client.plan != nil {
+			r.client.plan.recovery = newPlanRecovery(o.lanes, r.log)
+		}
+		if o.metricsAddr != "" {
+			instrumentConnections(r.client.client, metrics)
+		}
+	}
+	if o.specRun != nil {
+		r.initSpecScheduler(previous)
+	}
+	if previous != nil {
+		for _, v := range previous.httpInterrupted {
+			v["event"], v["phase"], v["outcome"] = "http_attempt", "end", "unknown_crash"
+			v["end"], v["status"], v["bytes_sent"], v["bytes_received"] = nil, nil, nil, nil
+			r.log(v)
+		}
+		for _, b := range r.backends {
+			b.spent = previous.backendSpent[b.name]
+		}
+		for _, j := range previous.interrupted {
+			entry := map[string]any{"event": "attempt_interrupted", "task": j.task.ID, "attempt": j.attempt}
+			if interruption, ok := previous.activeBackendAttempts[j.task.ID]; ok {
+				entry["backend"], entry["round"] = interruption.Backend, interruption.Round
+			}
+			r.log(entry)
+		}
+	}
 	metrics.collect = func() {
 		metrics.process()
 		r.mu.Lock()
@@ -1331,17 +1856,19 @@ func runCommand(ctx context.Context, o runOptions) error {
 			}
 		}()
 	}
-	r.client.configure(o)
-	if o.modelHTTP != nil {
-		r.client.client = o.modelHTTP
+	flags := map[string]any{"provider": o.provider, "plan_transport": o.planTransport, "sail_tier": o.sailTier, "price": o.price, "long_start": o.longStart, "check_mode": o.checkMode, "review_effort": o.reviewEffort, "review_model": o.reviewModel, "review_max_tokens": o.reviewMaxTokens, "review_max_turns": o.reviewMaxTurns, "tasks": o.tasks, "image": o.image, "out": o.out, "lanes": o.lanes, "max_inflight": o.maxInflight, "first_token_timeout": o.firstTokenTimeout.String(), "first_token_timeout_followup": o.followupTokenTimeout.String(), "attempt_timeout": o.attemptTimeout.String(), "stream_idle_timeout": o.streamIdleTimeout.String(), "stall_timeout": o.stallTimeout.String(), "lean_timeout": o.leanTimeout.String(), "box_usd_per_hour": o.boxRate, "attempts": o.attempts, "budget_usd": o.budget, "model": o.model, "effort": o.effort, "max_tokens": o.maxTokens, "max_turns": o.maxTurns, "lean_url": o.leanURL, "node_secret_file": o.nodeSecretFile, "lean_ssh": o.ssh, "allow_peak": o.allowPeak, "search_tool": o.searchTool, "key_file": o.keyFile, "base_url": o.baseURL}
+	if hasReads {
+		flags["inline_max_bytes"] = o.inlineMax
 	}
-	if err := r.client.configurePlan(o); err != nil {
-		return err
+	if o.backendsFile != "" {
+		flags["backends"] = o.backendsFile
 	}
-	if o.metricsAddr != "" {
-		instrumentConnections(r.client.client, metrics)
+	if len(o.headers) > 0 {
+		flags["header_names"] = slices.Sorted(maps.Keys(o.headers))
 	}
-	flags := map[string]any{"provider": o.provider, "sail_tier": o.sailTier, "price": o.price, "long_start": o.longStart, "check_mode": o.checkMode, "review_effort": o.reviewEffort, "review_max_tokens": o.reviewMaxTokens, "review_max_turns": o.reviewMaxTurns, "tasks": o.tasks, "image": o.image, "out": o.out, "lanes": o.lanes, "max_inflight": o.maxInflight, "first_token_timeout": o.firstTokenTimeout.String(), "stream_idle_timeout": o.streamIdleTimeout.String(), "stall_timeout": o.stallTimeout.String(), "lean_timeout": o.leanTimeout.String(), "box_usd_per_hour": o.boxRate, "attempts": o.attempts, "budget_usd": o.budget, "model": o.model, "effort": o.effort, "max_tokens": o.maxTokens, "max_turns": o.maxTurns, "lean_url": o.leanURL, "node_secret_file": o.nodeSecretFile, "lean_ssh": o.ssh, "allow_peak": o.allowPeak, "search_tool": o.searchTool, "key_file": o.keyFile, "base_url": o.baseURL}
+	if o.canary > 0 {
+		flags["canary"] = o.canary
+	}
 	if o.admitPulse > 0 {
 		flags["admit_pulse"], flags["admit_pulse_tokens"] = o.admitPulse.String(), o.admitPulseTokens
 	}
@@ -1357,7 +1884,30 @@ func runCommand(ctx context.Context, o runOptions) error {
 		if err != nil {
 			return err
 		}
-		r.log(map[string]any{"event": "run_start", "commit": binaryCommit, "flags": flags, "task_count": len(tasks), "lanes": o.lanes, "budget_usd": o.budget, "resume_signature": signature})
+		start := map[string]any{"event": "run_start", "commit": binaryCommit, "flags": flags, "task_count": len(tasks), "lanes": o.lanes, "budget_usd": o.budget, "resume_signature": signature}
+		if len(r.backends) > 0 {
+			var settings []map[string]any
+			for _, b := range r.backends {
+				setting := map[string]any{"name": b.name, "provider": b.opts.provider, "model": b.opts.model, "budget_usd": b.budget, "max_inflight": b.opts.maxInflight, "weight": b.weight}
+				if b.spec != nil {
+					setting["billing"], setting["max_sessions"], setting["priority"] = b.spec.Billing, b.spec.MaxSessions, b.spec.Priority
+				}
+				settings = append(settings, setting)
+			}
+			start["backends"] = settings
+		}
+		if o.specRun != nil {
+			start["input_digests"] = o.specRun.digests
+			start["answer_export"] = o.specRun.answerFile()
+			r.mu.Lock()
+			err := r.syncJournal(start)
+			r.mu.Unlock()
+			if err != nil {
+				return err
+			}
+		} else {
+			r.log(start)
+		}
 	} else {
 		r.log(map[string]any{"event": "run_resume"})
 	}
@@ -1400,82 +1950,162 @@ func runCommand(ctx context.Context, o runOptions) error {
 	var jobs []job
 	for n := 1; n <= o.attempts; n++ {
 		for _, t := range tasks {
+			if t.isRead() || len(r.backends) > 0 {
+				if n == 1 && !r.accepted[t.ID] {
+					jobs = append(jobs, job{t, n})
+				}
+				continue
+			}
 			if previous != nil && (previous.finished[resumeKey{t.ID, n}] || previous.accepted[t.ID]) {
 				continue
 			}
 			jobs = append(jobs, job{t, n})
 		}
 	}
-	work := make(chan job)
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := 1; i <= o.lanes; i++ {
-		wg.Add(1)
-		go func(lane int) {
-			defer wg.Done()
-			if lane > 1 {
-				timer := time.NewTimer(time.Duration(lane-1) * 200 * time.Millisecond)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-done:
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
+	var barrierErr error
+	if o.specRun != nil {
+		stopStatus := r.startSpecStatus(ctx, len(tasks))
+		var canary, bulk []job
+		canary, bulk, barrierErr = r.splitCanary(jobs, tasks)
+		if barrierErr != nil {
+			stopStatus()
+			return barrierErr
+		}
+		if r.canaryPins != nil {
+			r.runSpecJobs(ctx, canary, contexts, previous, true)
+			if ctx.Err() == nil {
+				barrierErr = r.evaluateCanary()
+			} else {
+				barrierErr = ctx.Err()
 			}
-			for j := range work {
+		}
+		if o.specRun.canaryOnly || barrierErr != nil {
+			if r.canaryPins != nil {
+				tasks = slices.DeleteFunc(slices.Clone(tasks), func(t task) bool { return r.canaryPins[t.ID] == "" })
+			}
+		} else {
+			r.runSpecJobs(ctx, bulk, contexts, previous, false)
+			if d := o.specRun.spec.Policy; d != nil && d.Duplicate != nil && d.Duplicate.Rate > 0 {
+				r.runDuplicates(ctx, tasks, previous)
+			}
+		}
+		stopStatus()
+	} else {
+		work := make(chan job)
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 1; i <= o.lanes; i++ {
+			wg.Add(1)
+			go func(lane int) {
+				defer wg.Done()
+				if lane > 1 {
+					timer := time.NewTimer(time.Duration(lane-1) * 200 * time.Millisecond)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-done:
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+				}
+				for j := range work {
+					if len(r.backends) == 0 && r.client.plan != nil {
+						if err := r.client.plan.recovery.wait(ctx); err != nil {
+							if errors.Is(err, errPlanHandshakeExhausted) {
+								r.mu.Lock()
+								if r.planFatal == nil {
+									r.planFatal = err
+								}
+								r.mu.Unlock()
+							}
+							return
+						}
+					}
+					if r.isDrained() {
+						return
+					}
+					if len(r.backends) > 0 {
+						r.runPooledTask(contexts[j.task.ID], lane, j, previous)
+						continue
+					}
+					if !j.task.isRead() {
+						r.lane(contexts[j.task.ID], lane, j)
+						continue
+					}
+					var invalidAnswers rejectionStreak
+					if previous != nil {
+						invalidAnswers = previous.invalidAnswers[j.task.ID]
+					}
+					r.mu.Lock()
+					past := r.attemptResults[j.task.ID]
+					r.mu.Unlock()
+					if len(past) > 0 && past[len(past)-1].Outcome == "stuck_rejection" {
+						continue
+					}
+					for j.attempt = 1; j.attempt <= o.attempts && !r.isDrained(); j.attempt++ {
+						if previous != nil && previous.finished[resumeKey{j.task.ID, j.attempt}] {
+							continue
+						}
+						stats := r.runAttempt(contexts[j.task.ID], lane, j, &invalidAnswers)
+						if stats.Outcome == "accepted" || stats.Outcome == "stuck_rejection" || stats.Outcome == "budget" {
+							break
+						}
+					}
+				}
+			}(i)
+		}
+		go func() {
+			defer close(done)
+			defer close(work)
+			var handshakeFailed <-chan struct{}
+			if len(r.backends) == 0 && r.client.plan != nil {
+				handshakeFailed = r.client.plan.recovery.failedSignal
+			}
+			for _, j := range jobs {
 				if r.isDrained() {
 					return
 				}
-				r.lane(contexts[j.task.ID], lane, j)
+				if o.boxRate > 0 && !r.reserve(0) {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-r.drained:
+					return
+				case <-handshakeFailed:
+					return
+				case work <- j:
+				}
 			}
-		}(i)
+		}()
+		workersDone := make(chan struct{})
+		go func() { wg.Wait(); close(workersDone) }()
+		r.status(len(tasks), false)
+		statusDone := make(chan struct{})
+		go func() {
+			defer close(statusDone)
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			n := 0
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-workersDone:
+					return
+				case <-ticker.C:
+					n++
+					r.status(len(tasks), n%2 == 0)
+				}
+			}
+		}()
+		<-workersDone
+		<-done
+		<-statusDone
 	}
-	go func() {
-		defer close(done)
-		defer close(work)
-		for _, j := range jobs {
-			if r.isDrained() {
-				return
-			}
-			if o.boxRate > 0 && !r.reserve(0) {
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-r.drained:
-				return
-			case work <- j:
-			}
-		}
-	}()
-	workersDone := make(chan struct{})
-	go func() { wg.Wait(); close(workersDone) }()
-	r.status(len(tasks), false)
-	statusDone := make(chan struct{})
-	go func() {
-		defer close(statusDone)
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		n := 0
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-workersDone:
-				return
-			case <-ticker.C:
-				n++
-				r.status(len(tasks), n%2 == 0)
-			}
-		}
-	}()
-	<-workersDone
-	<-done
-	<-statusDone
 	r.status(len(tasks), true)
 	stop := "all_tasks_done"
 	var failedTasks []string
@@ -1502,6 +2132,9 @@ func runCommand(ctx context.Context, o runOptions) error {
 				last = a.finished
 			}
 			sum.Outcome = a.Outcome
+			if a.Verdict != "" {
+				sum.Verdict = a.Verdict
+			}
 			sum.Turns += a.Turns
 			sum.Cost += a.Cost
 			sum.LeanChecks += a.LeanChecks
@@ -1518,31 +2151,60 @@ func runCommand(ctx context.Context, o runOptions) error {
 		if !first.IsZero() {
 			sum.WallMS = last.Sub(first).Milliseconds()
 		}
+		if stop := r.taskStops[t.ID]; stop != "" {
+			sum.Outcome = stop
+		}
+		if sum.Outcome == "backend_budget" {
+			sum.Outcome = "budget"
+		}
 		if r.accepted[t.ID] {
 			sum.Outcome = "accepted"
 		}
-		if sum.Outcome == "error" {
+		if sum.Outcome == "error" || sum.Outcome == "backend_unavailable" {
 			failedTasks = append(failedTasks, t.ID)
+		}
+		if sum.Outcome == "yield_guard" && stop == "all_tasks_done" {
+			stop = "yield_guard"
 		}
 		if sum.Outcome == "budget" {
 			stop = "budget"
 		} else if sum.Outcome == "peak" && stop != "budget" {
 			stop = "peak_gate"
-		} else if sum.Outcome == "error" && stop == "all_tasks_done" {
+		} else if (sum.Outcome == "error" || sum.Outcome == "backend_unavailable") && stop == "all_tasks_done" {
 			stop = "error"
 		}
-		r.log(map[string]any{"event": "task_end", "task": t.ID, "outcome": sum.Outcome, "failure_class": sum.Outcome, "attempts_used": len(attempts), "turns": sum.Turns, "usage": usage, "cost": sum.Cost, "wall_ms": sum.WallMS, "lean_checks": sum.LeanChecks, "last_lean_outcome": sum.LastLeanOutcome})
+		r.log(map[string]any{"event": "task_end", "task": t.ID, "outcome": sum.Outcome, "failure_class": sum.Outcome, "attempts_used": len(attempts), "turns": sum.Turns, "usage": usage, "cost": sum.Cost, "wall_ms": sum.WallMS, "lean_checks": sum.LeanChecks, "last_lean_outcome": sum.LastLeanOutcome, "verdict": sum.Verdict})
 	}
-	if r.client.plan != nil && r.client.plan.isLimited() {
+	if barrierErr != nil {
+		stop = "canary_failed"
+	} else if len(r.backends) == 0 && r.client.plan != nil && r.client.plan.isLimited() {
 		stop = "plan_limit"
+	} else if len(r.backends) == 0 && r.client.plan != nil && r.client.plan.recovery.failure() != nil {
+		stop = "handshake_exhausted"
 	} else if ctx.Err() != nil {
 		stop = "signal"
+	} else if r.yieldTotal != nil && !r.yieldTotal.admitted() {
+		stop = "yield_guard"
 	} else if r.isDrained() {
 		stop = "drain"
 	}
-	end := map[string]any{"event": "run_end", "stop_reason": stop, "spent": r.spent, "wall_ms": time.Since(r.started).Milliseconds()}
-	if r.client.plan != nil {
+	end := map[string]any{"event": "run_end", "stop_reason": stop, "task_count": len(tasks), "spent": r.spent, "wall_ms": time.Since(r.started).Milliseconds()}
+	r.addNodeBusyCounters(end)
+	if o.specRun != nil {
+		rentals := map[string]float64{}
+		for _, b := range r.backends {
+			if b.spec.Billing == "rental" {
+				rentals[b.name] = time.Since(r.started).Hours() * b.spec.USDPerHour
+			}
+		}
+		end["rentals_usd"] = rentals
+	}
+	if len(r.backends) == 0 && r.client.plan != nil {
 		end["api_equivalent_usd"] = r.spent
+		r.client.plan.recovery.addCounters(end)
+		if err := r.client.plan.recovery.failure(); err != nil && r.planFatal == nil {
+			r.planFatal = err
+		}
 	}
 	if o.boxRate > 0 {
 		boxSpent := time.Since(r.started).Seconds() * o.boxRate / 3600
@@ -1554,19 +2216,29 @@ func runCommand(ctx context.Context, o runOptions) error {
 		end["reviewer_usage"] = r.reviewerUsage
 		end["reviewer_deepseek_equivalent_usd"] = r.reviewerUsage.Cost(false)
 	}
+	if o.canary > 0 {
+		r.log(reportCanary(os.Stderr, tasks, r.accepted, r.attemptResults, num(end["spent"])))
+	}
 	if err := r.log(end); err != nil {
 		return err
 	}
 	if report, err := readReport(o.out); err == nil {
 		printReconciliation(os.Stdout, report.Reconciliation)
+		printBackendReports(os.Stdout, report.Backends)
 	} else {
 		return fmt.Errorf("reconciliation: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if barrierErr != nil {
+		return barrierErr
+	}
 	if r.planFatal != nil {
 		return r.planFatal
+	}
+	if stop == "yield_guard" {
+		return fmt.Errorf("run stopped by yield guard")
 	}
 	if len(failedTasks) > 0 {
 		return fmt.Errorf("run failed for %d task(s): %s; see journal.jsonl for details", len(failedTasks), strings.Join(failedTasks, ", "))
@@ -1574,8 +2246,18 @@ func runCommand(ctx context.Context, o runOptions) error {
 	return nil
 }
 func parseRun(args []string) error {
+	if specInvocation(args) {
+		return parseSpecCommand("run", args)
+	}
+	return parseLegacyRun(args)
+}
+
+func parseLegacyRun(args []string) error {
 	f := flag.NewFlagSet("run", flag.ContinueOnError)
 	var o runOptions
+	o.command = "run"
+	printSpec := f.Bool("print-spec", false, "print equivalent JSON spec")
+	dryRun := f.Bool("dry-run", false, "check the compiled spec without inference")
 	sandbox := f.Bool("sandbox", true, "require process sandbox")
 	noSandbox := f.Bool("no-sandbox", false, "explicitly run without process isolation")
 	f.StringVar(&o.tasks, "tasks", "", "JSONL tasks")
@@ -1588,14 +2270,19 @@ func parseRun(args []string) error {
 	pulseFlags(f, &o)
 	f.IntVar(&o.maxInflight, "max-inflight", 0, "maximum concurrent model requests (default lanes)")
 	f.DurationVar(&o.firstTokenTimeout, "first-token-timeout", 10*time.Minute, "maximum wait for first model token")
+	f.DurationVar(&o.followupTokenTimeout, "first-token-timeout-followup", 3*time.Minute, "maximum wait for first token on later requests with --long-start")
+	f.DurationVar(&o.attemptTimeout, "attempt-timeout", 0, "wall-clock limit per attempt (0 disables)")
 	f.DurationVar(&o.streamIdleTimeout, "stream-idle-timeout", 2*time.Minute, "maximum idle time after first model token")
 	f.DurationVar(&o.stallTimeout, "stall-timeout", 10*time.Minute, "maximum time without lane progress")
 	f.DurationVar(&o.leanTimeout, "lean-timeout", defaultLeanTimeout, "maximum time per Lean or review check, including queueing")
 	f.Float64Var(&o.boxRate, "box-usd-per-hour", 0, "box hourly rate; use wall time for budget")
 	f.IntVar(&o.attempts, "attempts", 1, "attempts per task")
 	f.Float64Var(&o.budget, "budget-usd", 0, "budget")
-	f.StringVar(&o.checkMode, "check-mode", "lean", "proof feedback: lean or review")
+	f.StringVar(&o.checkMode, "check-mode", "", "lean or review for proofs, schema for read tasks (default inferred)")
+	f.IntVar(&o.inlineMax, "inline-max-bytes", defaultInlineMax, "maximum total bytes of inline image text")
+	f.IntVar(&o.canary, "canary", 0, "run only the first N tasks and report results (0 disables)")
 	f.StringVar(&o.reviewEffort, "review-effort", "low", "reviewer reasoning effort")
+	f.StringVar(&o.reviewModel, "review-model", "", "reviewer model (default: worker model)")
 	f.IntVar(&o.reviewMaxTokens, "review-max-tokens", 16384, "reviewer maximum output tokens")
 	f.IntVar(&o.reviewMaxTurns, "review-max-turns", 8, "maximum reviewer turns per check")
 	f.StringVar(&o.model, "model", "deepseek-flash", "model")
@@ -1610,9 +2297,11 @@ func parseRun(args []string) error {
 	f.BoolVar(&o.searchTool, "search-tool", false, "enable node-side Lean lemma search")
 	f.BoolVar(&o.allowPeak, "allow-peak", false, "allow peak requests")
 	home, _ := os.UserHomeDir()
-	f.StringVar(&o.keyFile, "key-file", filepath.Join(home, ".config/agentos/deepseek.key"), "key file")
+	f.StringVar(&o.keyFile, "key-file", filepath.Join(home, ".config/agentos/deepseek.key"), "key file, or none to omit Authorization for API-key providers")
 	f.StringVar(&o.baseURL, "base-url", "https://api.deepseek.com", "model API URL")
+	f.StringVar(&o.backendsFile, "backends", "", "JSON file with named backend configurations")
 	providerFlags(f, &o)
+	f.Var(modelHeaderFlag{&o.headers}, "header", "extra model request header K=V (repeatable)")
 	if e := f.Parse(args); e != nil {
 		return e
 	}
@@ -1625,7 +2314,7 @@ func parseRun(args []string) error {
 		}
 		for name, value := range flags {
 			name = strings.ReplaceAll(name, "_", "-")
-			if name == "out" || explicit[name] || f.Lookup(name) == nil {
+			if name == "out" || (name == "plan-transport" && value == "") || explicit[name] || f.Lookup(name) == nil {
 				continue
 			}
 			if err := f.Set(name, fmt.Sprint(value)); err != nil {
@@ -1633,12 +2322,22 @@ func parseRun(args []string) error {
 			}
 		}
 	}
-	if err := configureProvider(f, &o); err != nil {
-		return err
+	if o.backendsFile == "" {
+		if err := configureProvider(f, &o); err != nil {
+			return err
+		}
+	} else {
+		for _, name := range []string{"base-url", "effort", "header", "key-file", "model", "price", "provider", "sail-tier"} {
+			if explicit[name] {
+				return fmt.Errorf("--%s is configured per backend with --backends", name)
+			}
+		}
 	}
-	if o.provider == "openai-plan" && o.checkMode == "review" {
-		return fmt.Errorf("openai-plan does not support model review (--check-mode review)")
-	}
+	f.Visit(func(fl *flag.Flag) {
+		if fl.Name == "first-token-timeout" {
+			o.explicitFirstTokenTimeout = true
+		}
+	})
 	if o.resume != "" && o.out == "" {
 		o.out = o.resume
 	}
@@ -1662,7 +2361,7 @@ func parseRun(args []string) error {
 	if o.reviewMaxTurns < 1 || o.reviewMaxTokens < 1 {
 		return fmt.Errorf("review limits must be positive")
 	}
-	if o.firstTokenTimeout <= 0 || o.streamIdleTimeout <= 0 || o.stallTimeout <= 0 || o.leanTimeout <= 0 {
+	if o.firstTokenTimeout <= 0 || o.followupTokenTimeout <= 0 || o.attemptTimeout < 0 || o.streamIdleTimeout <= 0 || o.stallTimeout <= 0 || o.leanTimeout <= 0 {
 		return fmt.Errorf("timeouts must be positive")
 	}
 	if boxSpecified && o.boxRate <= 0 {
@@ -1683,7 +2382,55 @@ func parseRun(args []string) error {
 	signal.Notify(drainSignal, syscall.SIGUSR1)
 	defer signal.Stop(drainSignal)
 	o.drainSignal = drainSignal
-	if !*noSandbox {
+	if o.inlineMax < 1 || o.canary < 0 {
+		return fmt.Errorf("--inline-max-bytes must be positive and --canary must be nonnegative")
+	}
+	compiled, err := compileLegacySpec(o, f)
+	if err != nil {
+		return err
+	}
+	if *printSpec {
+		return printRunSpec(os.Stdout, compiled)
+	}
+	if *dryRun {
+		if err := compiled.validate(); err != nil {
+			return err
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		if err := compiled.resolvePaths(cwd); err != nil {
+			return err
+		}
+		options := compiled.options()
+		options.specRun = &specRun{spec: compiled}
+		return dryRunSpec(ctx, options)
+	}
+	return runCompiledLegacy(ctx, compiled, o, *noSandbox, args)
+}
+
+func runCompiledLegacy(ctx context.Context, compiled RunSpec, o runOptions, noSandbox bool, args []string) error {
+	// Keep compatibility-only scheduler and request settings supplied by the
+	// legacy parser, while routing the compiled world, tasks and run limits.
+	o.tasks, o.image, o.attempts = compiled.Tasks.File, compiled.World.Image, compiled.Tasks.Attempts
+	if o.command == "generate" {
+		if !noSandbox {
+			return sandboxRun(ctx, o, args)
+		}
+		if err := sandboxClients(&o); err != nil {
+			return err
+		}
+		return generateCommand(ctx, o)
+	}
+	if !noSandbox {
+		tasks, err := readTasks(o.tasks)
+		if err != nil {
+			return err
+		}
+		if err := runTaskMode(&o, tasks); err != nil {
+			return err
+		}
 		return sandboxRun(ctx, o, args)
 	}
 	if err := sandboxClients(&o); err != nil {

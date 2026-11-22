@@ -56,7 +56,7 @@ func endpointURL(raw string) (*url.URL, string, error) {
 	}
 	return u, port, nil
 }
-func prepareSandbox(o runOptions, ips []string) (sandboxPlan, error) {
+func prepareSandbox(o runOptions, ips []string, extraInputs ...string) (sandboxPlan, error) {
 	var p sandboxPlan
 	if o.metricsAddr != "" {
 		return p, fmt.Errorf("--metrics-addr is unavailable inside the macOS sandbox; use --no-sandbox only in a separately isolated trusted environment")
@@ -64,7 +64,7 @@ func prepareSandbox(o runOptions, ips []string) (sandboxPlan, error) {
 	if o.ssh != "" {
 		return p, fmt.Errorf("sandbox does not support --lean-ssh: ssh requires additional remote network access and credential/configuration files; create the tunnel separately or use --no-sandbox")
 	}
-	if o.tasks == "" || o.image == "" || (o.keyFile == "" && isDeepSeek(o.baseURL)) || (o.nodeSecretFile == "" && o.checkMode != "review") || o.out == "" {
+	if o.tasks == "" || o.image == "" || (o.keyFile == "" && isDeepSeek(o.baseURL)) || (o.nodeSecretFile == "" && o.checkMode != "review" && o.checkMode != "schema") || o.out == "" {
 		return p, fmt.Errorf("sandbox requires tasks, image, node secret and output paths, and a key for DeepSeek")
 	}
 	model, port, err := endpointURL(o.baseURL)
@@ -72,13 +72,15 @@ func prepareSandbox(o runOptions, ips []string) (sandboxPlan, error) {
 		return p, err
 	}
 	p.modelHost, p.modelPort = model.Hostname(), port
-	node, nodePort, err := endpointURL(o.leanURL)
-	if err != nil {
-		return p, err
-	}
-	p.nodePort = nodePort
-	if node.Scheme != "http" || node.Hostname() != "127.0.0.1" {
-		return p, fmt.Errorf("sandbox requires an http Lean node at 127.0.0.1")
+	if o.checkMode != "schema" {
+		node, nodePort, err := endpointURL(o.leanURL)
+		if err != nil {
+			return p, err
+		}
+		p.nodePort = nodePort
+		if node.Scheme != "http" || node.Hostname() != "127.0.0.1" {
+			return p, fmt.Errorf("sandbox requires an http Lean node at 127.0.0.1")
+		}
 	}
 	for _, ip := range ips {
 		parsed := net.ParseIP(ip)
@@ -94,12 +96,13 @@ func prepareSandbox(o runOptions, ips []string) (sandboxPlan, error) {
 	if o.nodeSecretFile != "" {
 		names = append(names, o.nodeSecretFile)
 	}
-	if o.keyFile != "" {
+	if o.keyFile != "" && o.keyFile != "none" {
 		names = append(names, o.keyFile)
 	}
 	if o.dedupeFile != "" {
 		names = append(names, o.dedupeFile)
 	}
+	names = append(names, extraInputs...)
 	for _, name := range names {
 		f, err := canonicalExisting(name)
 		if err != nil {
@@ -163,7 +166,7 @@ func sandboxRuntimePaths() ([]string, error) {
 }
 
 func sbQuote(s string) string { return strconv.Quote(s) }
-func sandboxProfile(executable string, inputs []string, out, temp, modelPort, nodePort string) (string, error) {
+func sandboxProfile(executable string, inputs []string, out, temp, modelPort, nodePort string, extraPorts ...string) (string, error) {
 	// SBPL compares resolved filesystem paths. Resolve here, including callers
 	// that do not go through prepareSandbox, and fail closed on missing paths.
 	var err error
@@ -240,12 +243,26 @@ func sandboxProfile(executable string, inputs []string, out, temp, modelPort, no
 		b.WriteString("(allow file-read* file-write* (subpath " + sbQuote(p) + "))\n")
 	}
 	// SBPL only accepts * and localhost as hosts in network address filters.
-	b.WriteString("(allow network-outbound (remote ip " + sbQuote(net.JoinHostPort("*", modelPort)) + "))\n")
-	b.WriteString("(allow network-outbound (remote ip " + sbQuote(net.JoinHostPort("localhost", nodePort)) + "))\n")
+	ports := map[string]bool{}
+	for _, port := range append([]string{modelPort}, extraPorts...) {
+		if !ports[port] {
+			b.WriteString("(allow network-outbound (remote ip " + sbQuote(net.JoinHostPort("*", port)) + "))\n")
+			ports[port] = true
+		}
+	}
+	if nodePort != "" {
+		b.WriteString("(allow network-outbound (remote ip " + sbQuote(net.JoinHostPort("localhost", nodePort)) + "))\n")
+	}
 	return b.String(), nil
 }
 
+type sandboxEndpoint struct {
+	Host, Port string
+	IPs        []string
+	KeyFile    string
+}
 type sandboxNetwork struct {
+	Backends map[string]sandboxEndpoint
 	Host     string
 	Port     string
 	IPs      []string
@@ -254,32 +271,91 @@ type sandboxNetwork struct {
 	PlanHome string
 }
 
-func sandboxRun(ctx context.Context, o runOptions, args []string) error {
-	if o.tasks == "" || o.image == "" || (o.keyFile == "" && isDeepSeek(o.baseURL)) || (o.nodeSecretFile == "" && o.checkMode != "review") || o.out == "" {
-		return fmt.Errorf("sandbox requires tasks, image, node secret and output paths, and a key for DeepSeek")
-	}
-	if o.ssh != "" {
-		return fmt.Errorf("sandbox does not support --lean-ssh: ssh needs remote network access and credential/configuration files; create the tunnel separately or use --no-sandbox")
-	}
-	u, _, err := endpointURL(o.baseURL)
+func resolveSandboxEndpoint(ctx context.Context, raw string) (sandboxEndpoint, error) {
+	u, port, err := endpointURL(raw)
 	if err != nil {
-		return err
+		return sandboxEndpoint{}, err
 	}
-	var ips []string
-	if ip := net.ParseIP(u.Hostname()); ip != nil {
+	endpoint := sandboxEndpoint{Host: u.Hostname(), Port: port}
+	if ip := net.ParseIP(endpoint.Host); ip != nil {
 		if v := ip.To4(); v != nil {
-			ips = append(ips, v.String())
+			endpoint.IPs = append(endpoint.IPs, v.String())
 		}
 	} else {
-		found, e := net.DefaultResolver.LookupIP(ctx, "ip4", u.Hostname())
-		if e != nil {
-			return fmt.Errorf("resolve sandbox model host: %w", e)
+		found, err := net.DefaultResolver.LookupIP(ctx, "ip4", endpoint.Host)
+		if err != nil {
+			return sandboxEndpoint{}, fmt.Errorf("resolve sandbox model host: %w", err)
 		}
 		for _, ip := range found {
-			ips = append(ips, ip.String())
+			endpoint.IPs = append(endpoint.IPs, ip.String())
 		}
 	}
-	plan, err := prepareSandbox(o, ips)
+	if len(endpoint.IPs) == 0 {
+		return sandboxEndpoint{}, fmt.Errorf("sandbox: model host has no IPv4 address")
+	}
+	return endpoint, nil
+}
+
+func sandboxRun(ctx context.Context, o runOptions, args []string) error {
+	primary := o
+	cfg := sandboxNetwork{}
+	var extraInputs, extraPorts []string
+	var primaryEndpoint sandboxEndpoint
+	needsPlan := o.provider == "openai-plan"
+	if o.backendsFile != "" || o.specRun != nil {
+		if o.maxInflight == 0 {
+			o.maxInflight = o.lanes
+		}
+		var backends []*runBackend
+		var err error
+		if o.specRun != nil {
+			backends, err = o.specRun.spec.buildBackends(o)
+			extraInputs = append(extraInputs, specPathOptions(o.specRun)...)
+		} else {
+			backends, _, err = loadBackends(o)
+			extraInputs = append(extraInputs, o.backendsFile)
+		}
+		if err != nil {
+			return err
+		}
+		primary = backends[0].opts
+		cfg.Backends = make(map[string]sandboxEndpoint, len(backends))
+		for i, b := range backends {
+			endpoint, err := resolveSandboxEndpoint(ctx, b.opts.baseURL)
+			if err != nil {
+				return fmt.Errorf("backend %q: %w", b.name, err)
+			}
+			if b.opts.provider == "openai-plan" {
+				needsPlan = true
+				if b.opts.baseURL != planResource {
+					return fmt.Errorf("sandboxed openai-plan requires the official API endpoint")
+				}
+			}
+			endpoint.KeyFile = b.opts.keyFile
+			if endpoint.KeyFile != "" && endpoint.KeyFile != "none" {
+				endpoint.KeyFile, err = canonicalExisting(endpoint.KeyFile)
+				if err != nil {
+					return fmt.Errorf("backend %q key file: %w", b.name, err)
+				}
+				if i > 0 {
+					extraInputs = append(extraInputs, endpoint.KeyFile)
+				}
+			}
+			cfg.Backends[b.name] = endpoint
+			if i == 0 {
+				primaryEndpoint = endpoint
+			}
+			extraPorts = append(extraPorts, endpoint.Port)
+		}
+	}
+	if len(cfg.Backends) == 0 {
+		var err error
+		primaryEndpoint, err = resolveSandboxEndpoint(ctx, o.baseURL)
+		if err != nil {
+			return err
+		}
+	}
+	plan, err := prepareSandbox(primary, primaryEndpoint.IPs, extraInputs...)
 	if err != nil {
 		return err
 	}
@@ -297,9 +373,9 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg := sandboxNetwork{Host: plan.modelHost, Port: plan.modelPort, IPs: plan.modelIPs, Roots: roots}
-	if o.provider == "openai-plan" {
-		if o.baseURL != planResource {
+	cfg.Host, cfg.Port, cfg.IPs, cfg.Roots = plan.modelHost, plan.modelPort, plan.modelIPs, roots
+	if needsPlan {
+		if o.backendsFile == "" && o.specRun == nil && o.baseURL != planResource {
 			return fmt.Errorf("sandboxed openai-plan requires the official API endpoint")
 		}
 		home, e := os.UserHomeDir()
@@ -333,11 +409,11 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 	}
 	defer rd.Close()
 	go func() { _, _ = wr.Write(data); _ = wr.Close() }()
-	profile, err := sandboxProfile(plan.executable, plan.inputs, plan.out, temp, plan.modelPort, plan.nodePort)
+	profile, err := sandboxProfile(plan.executable, plan.inputs, plan.out, temp, plan.modelPort, plan.nodePort, extraPorts...)
 	if err != nil {
 		return err
 	}
-	if o.provider == "openai-plan" {
+	if needsPlan {
 		profile, err = planSandboxProfile(profile, cfg.PlanHome, plan.out)
 		if err != nil {
 			return err
@@ -349,22 +425,36 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 		}
 	}
 	command, inputFlag := "run", "--tasks"
-	if o.command == "generate" {
+	if o.specRun != nil {
+		command = o.command
+	} else if o.command == "generate" {
 		command, inputFlag = "generate", "--items"
 	}
 	cmdArgs := append([]string{"-p", profile, plan.executable, command}, args...)
-	cmdArgs = append(cmdArgs, inputFlag, plan.inputs[0], "--image", plan.inputs[1], "--out", plan.out, "--no-sandbox")
-	idx := 2
-	if o.nodeSecretFile != "" {
-		cmdArgs = append(cmdArgs, "--node-secret-file", plan.inputs[idx])
-		idx++
-	}
-	if o.keyFile != "" {
-		cmdArgs = append(cmdArgs, "--key-file", plan.inputs[idx])
-		idx++
-	}
-	if o.dedupeFile != "" {
-		cmdArgs = append(cmdArgs, "--dedupe-file", plan.inputs[idx])
+	if o.specRun == nil {
+		cmdArgs = append(cmdArgs, inputFlag, plan.inputs[0], "--image", plan.inputs[1], "--out", plan.out, "--no-sandbox")
+		idx := 2
+		if o.nodeSecretFile != "" {
+			cmdArgs = append(cmdArgs, "--node-secret-file", plan.inputs[idx])
+			idx++
+		}
+		if len(cfg.Backends) == 0 && o.keyFile != "" && o.keyFile != "none" {
+			cmdArgs = append(cmdArgs, "--key-file", plan.inputs[idx])
+			idx++
+		}
+		if o.dedupeFile != "" {
+			cmdArgs = append(cmdArgs, "--dedupe-file", plan.inputs[idx])
+		}
+		if o.backendsFile != "" {
+			config, err := canonicalExisting(o.backendsFile)
+			if err != nil {
+				return err
+			}
+			cmdArgs = append(cmdArgs, "--backends", config)
+		}
+		if o.resume != "" {
+			cmdArgs = append(cmdArgs, "--resume", plan.out)
+		}
 	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", cmdArgs...)
 	// The caller's cwd need not be readable under the profile.
@@ -374,6 +464,15 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 	cmd.Env = []string{"TMPDIR=" + temp, "AGENTOS_SANDBOX_NETWORK_FD=3"}
 	if cfg.PlanHome != "" {
 		cmd.Env = append(cmd.Env, "HOME="+cfg.PlanHome)
+	} else if o.specRun != nil {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		cmd.Env = append(cmd.Env, "HOME="+home)
+	}
+	if o.specRun != nil && o.specRun.canaryReceipt != "" {
+		cmd.Env = append(cmd.Env, "AGENTOS_SPEC_CANARY_RECEIPT="+o.specRun.canaryReceipt)
 	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("sandboxed run: %w", err)
@@ -415,15 +514,40 @@ func configureSandboxClients(o *runOptions, cfg sandboxNetwork) error {
 	if !roots.AppendCertsFromPEM(cfg.Roots) {
 		return fmt.Errorf("sandbox: no system CA certificates")
 	}
+	if len(cfg.Backends) > 0 {
+		o.sandboxBackend = func(name string, settings *runOptions) error {
+			ep, ok := cfg.Backends[name]
+			u, port, err := endpointURL(settings.baseURL)
+			if !ok || err != nil || ep.Host != u.Hostname() || ep.Port != port {
+				return fmt.Errorf("model endpoint is outside the sandbox configuration")
+			}
+			settings.keyFile = ep.KeyFile
+			settings.modelHTTP = pinnedSandboxModel(*settings, ep, cfg, roots)
+			return nil
+		}
+	} else {
+		o.modelHTTP = pinnedSandboxModel(*o, sandboxEndpoint{Host: cfg.Host, Port: cfg.Port, IPs: cfg.IPs}, cfg, roots)
+	}
+	nodeTr := http.DefaultTransport.(*http.Transport).Clone()
+	nodeTr.Proxy = nil
+	o.nodeHTTP = &http.Client{Transport: nodeTr, CheckRedirect: refuseSandboxRedirect}
+	return nil
+}
+
+func refuseSandboxRedirect(*http.Request, []*http.Request) error {
+	return fmt.Errorf("sandbox: redirects disabled")
+}
+
+func pinnedSandboxModel(o runOptions, ep sandboxEndpoint, cfg sandboxNetwork, roots *x509.CertPool) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	tr.ForceAttemptHTTP2 = true
 	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
-		ips := cfg.IPs
-		allowed := strings.EqualFold(host, cfg.Host) && port == cfg.Port
-		if cfg.PlanHome != "" && strings.EqualFold(host, "auth.openai.com") && port == "443" {
+		ips := ep.IPs
+		allowed := strings.EqualFold(host, ep.Host) && port == ep.Port
+		if o.provider == "openai-plan" && cfg.PlanHome != "" && strings.EqualFold(host, "auth.openai.com") && port == "443" {
 			allowed = true
 			ips = cfg.AuthIPs
 		}
@@ -449,6 +573,9 @@ func configureSandboxClients(o *runOptions, cfg sandboxNetwork) error {
 	if limit <= 0 {
 		limit = 1
 	}
+	if o.provider == "sail" && o.sailTier == "flex" && limit > 4 {
+		limit = 4
+	}
 	tr.MaxConnsPerHost = limit
 	tr.MaxIdleConnsPerHost = limit
 	tr.MaxIdleConns = limit
@@ -459,12 +586,7 @@ func configureSandboxClients(o *runOptions, cfg sandboxNetwork) error {
 		tr.Protocols.SetUnencryptedHTTP2(true)
 		tr.MaxConnsPerHost = 1
 	}
-	noRedirect := func(*http.Request, []*http.Request) error { return fmt.Errorf("sandbox: redirects disabled") }
-	o.modelHTTP = &http.Client{Transport: tr, CheckRedirect: noRedirect}
-	nodeTr := http.DefaultTransport.(*http.Transport).Clone()
-	nodeTr.Proxy = nil
-	o.nodeHTTP = &http.Client{Transport: nodeTr, CheckRedirect: noRedirect}
-	return nil
+	return &http.Client{Transport: tr, CheckRedirect: refuseSandboxRedirect}
 }
 
 // planSandboxProfile extends the unchanged general profile with literal credential paths.

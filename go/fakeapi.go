@@ -197,6 +197,9 @@ func fakeTask(ms []Message) (task, int, string) {
 	for _, m := range ms {
 		if m.Role == "user" && t.ID == "" {
 			_, v, ok := strings.Cut(m.Content, "Task: ")
+			if i := strings.LastIndex(m.Content, readTaskMarker); i >= 0 {
+				v, ok = m.Content[i+len(readTaskMarker):], true
+			}
 			if ok {
 				_ = json.Unmarshal([]byte(v), &t)
 			}

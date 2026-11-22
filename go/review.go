@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -158,11 +159,13 @@ func reviewRead(ctx context.Context, f *FS, call ToolCall) string {
 	return out
 }
 func (r *runState) review(ctx context.Context, f *FS, t task, file string, lane, attempt, turn int, total *Usage, totalCost *float64) (string, string, error) {
+	o, client := r.modelBackend(ctx)
+	backend := backendFrom(ctx)
 	// In long-start mode the request's first-token and idle timers bound
 	// model waits. An overall review deadline could otherwise expire in the
 	// middle of a protected first-token window.
 	var done func()
-	if r.opts.longStart {
+	if o.longStart || o.provider == "sail" && o.sailTier == "flex" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
 		resume := pauseLaneWatchdog(ctx)
@@ -171,48 +174,81 @@ func (r *runState) review(ctx context.Context, f *FS, t task, file string, lane,
 		ctx, done = r.leanContext(ctx)
 	}
 	defer done()
+	if client.plan != nil {
+		// Each review has its own history and socket, separate from the worker
+		// and from other reviews in the same attempt. Keep the attempt request
+		// counter in ctx so the shared follow-up window still applies.
+		ctx = context.WithValue(ctx, planCacheContextKey{}, newRunID())
+		defer r.closePlanContext(ctx)
+	}
 	occ := candidateOccurrence{Lane: lane, Attempt: attempt, Turn: turn, Verdict: "unknown"}
-	if err := r.saveCandidate(t, file, occ); err != nil {
+	if err := r.saveReviewCandidate(t, file, occ); err != nil {
 		return "", "unknown", err
 	}
 	taskJSON, _ := json.Marshal(t)
 	messages := []Message{{Role: "system", Content: reviewerPrompt}, {Role: "user", Content: "Task skeleton: " + string(taskJSON) + "\nCandidate file:\n" + file}}
+	if t.isRead() {
+		messages = []Message{{Role: "system", Content: "Review the submitted answer against the task and available sources. End with VERDICT: likely-ok or VERDICT: likely-error."}, {Role: "user", Content: "Task: " + t.Prompt + "\nAnswer: " + file}}
+	}
 	var promptEstimate promptTracker
 	verdict := "unknown"
 	response := ""
-	for n := 1; n <= r.opts.reviewMaxTurns; n++ {
-		body := map[string]any{"model": r.opts.model, "messages": messages, "tools": reviewTools, "tool_choice": "auto", "stream": true, "stream_options": map[string]any{"include_usage": true}, "max_tokens": r.opts.reviewMaxTokens, "temperature": 1.0, "top_p": 1.0}
-		if r.opts.reviewEffort != "" {
-			body["reasoning_effort"] = r.opts.reviewEffort
-			if !isDeepSeek(r.opts.baseURL) {
-				body["chat_template_kwargs"] = map[string]any{"reasoning_effort": r.opts.reviewEffort}
+	model := o.reviewModel
+	if model == "" {
+		model = o.model
+	}
+	priceOpts := o
+	priceOpts.model = model
+	for n := 1; n <= o.reviewMaxTurns; n++ {
+		body := map[string]any{"model": model, "messages": messages, "tools": reviewTools, "tool_choice": "auto", "stream": true, "stream_options": map[string]any{"include_usage": true}, "max_tokens": o.reviewMaxTokens, "temperature": 1.0, "top_p": 1.0}
+		if o.reviewEffort != "" {
+			body["reasoning_effort"] = o.reviewEffort
+			if !isDeepSeek(o.baseURL) {
+				body["chat_template_kwargs"] = map[string]any{"reasoning_effort": o.reviewEffort}
 			}
 		}
 		r.laneState(lane, "waiting_model")
-		select {
-		case r.admission <- struct{}{}:
-		case <-ctx.Done():
-			return "", verdict, ctx.Err()
-		}
-		peak := r.opts.peak()
-		if peak && !r.opts.allowPeak {
+		var comp completion
+		var admission admissionResult
+		var err error
+		var cost float64
+		peak := o.peak()
+		if o.specRun != nil {
+			if peak && !o.allowPeak {
+				return "", verdict, fmt.Errorf("peak gate")
+			}
+			comp, admission, cost, err = r.specModelRequest(ctx, body, &promptEstimate, priceOpts.prices(), peak, lane, t.ID, attempt, turn, n)
+			r.laneState(lane, "waiting_tool")
+		} else {
+			select {
+			case r.admission <- struct{}{}:
+			case <-ctx.Done():
+				return "", verdict, ctx.Err()
+			}
+			peak = o.peak()
+			if peak && !o.allowPeak {
+				<-r.admission
+				return "", verdict, fmt.Errorf("peak gate")
+			}
+			estimateBody := any(body)
+			if client.plan != nil || o.provider == "sail" && o.sailTier == "flex" {
+				estimateBody = planEstimateBody(body)
+			}
+			raw, _ := json.Marshal(estimateBody)
+			estimate := priceOpts.prices().cost(Usage{PromptCacheMiss: int64(len(raw)), Completion: int64(o.reviewMaxTokens)}, peak)
+			if err := r.reserveModel(ctx, estimate); err != nil {
+				<-r.admission
+				if backend == nil && errors.Is(err, errRunBudget) {
+					err = fmt.Errorf("budget gate")
+				}
+				return "", verdict, err
+			}
+			requestCtx := r.retryChargeContext(ctx, priceOpts.prices(), peak, estimate)
+			comp, admission, err = r.modelRequestTracked(r.observeHTTP(requestCtx, lane, t.ID, attempt, turn, n), body, &promptEstimate, func() bool { return o.boxRate == 0 || r.reserve(0) })
 			<-r.admission
-			return "", verdict, fmt.Errorf("peak gate")
+			r.laneState(lane, "waiting_tool")
+			cost = r.finishModelRequest(ctx, &comp, err, priceOpts.prices(), peak, estimate)
 		}
-		raw, _ := json.Marshal(body)
-		estimate := r.opts.prices().cost(Usage{PromptCacheMiss: int64(len(raw)), Completion: int64(r.opts.reviewMaxTokens)}, peak)
-		if !r.reserve(estimate) {
-			<-r.admission
-			return "", verdict, fmt.Errorf("budget gate")
-		}
-		comp, admission, err := r.modelRequestTracked(r.observeHTTP(ctx, lane, t.ID, attempt, turn, n), body, &promptEstimate, func() bool { return r.opts.boxRate == 0 || r.reserve(0) })
-		<-r.admission
-		r.laneState(lane, "waiting_tool")
-		cost := r.opts.prices().cost(comp.Usage, peak)
-		if err != nil && comp.Streamed && comp.Usage == (Usage{}) {
-			cost = estimate
-		}
-		r.settle(estimate, comp.Usage, cost)
 		total.Prompt += comp.Usage.Prompt
 		total.PromptCacheHit += comp.Usage.PromptCacheHit
 		total.PromptCacheMiss += comp.Usage.PromptCacheMiss
@@ -226,11 +262,35 @@ func (r *runState) review(ctx context.Context, f *FS, t task, file string, lane,
 		r.reviewerUsage.Completion += comp.Usage.Completion
 		r.reviewerUsage.Details.Reasoning += comp.Usage.Details.Reasoning
 		r.mu.Unlock()
-		entry := map[string]any{"event": "reviewer_request", "provider": r.opts.provider, "tier": r.opts.sailTier, "lane": lane, "task": t.ID, "attempt": attempt, "turn": turn, "review_turn": n, "verdict": "pending", "usage": comp.Usage, "cost": cost, "latency_ms": comp.TotalMS, "first_token_ms": comp.FirstTokenMS, "http_status": comp.HTTPStatus, "finish_reason": comp.Finish, "retry_reasons": comp.RetryReasons}
+		entry := map[string]any{"event": "reviewer_request", "provider": o.provider, "tier": o.sailTier, "lane": lane, "task": t.ID, "attempt": attempt, "turn": turn, "review_turn": n, "verdict": "pending", "usage": comp.Usage, "cost": cost, "latency_ms": comp.TotalMS, "first_token_ms": comp.FirstTokenMS, "http_status": comp.HTTPStatus, "finish_reason": comp.Finish, "retry_reasons": comp.RetryReasons}
+		entry["model"] = model
+		entry["retry_count"] = comp.RetryCount
 		admission.addTo(entry)
+		if client.plan != nil {
+			r.addPlanJournal(entry, comp, lane, t.ID, turn)
+		}
+		if o.provider == "sail" && o.sailTier == "flex" {
+			addFlexJournal(entry, comp)
+		}
 		if err != nil {
+			if backend == nil && errors.Is(err, errPlanLimit) {
+				r.drain()
+				r.logAttempt(ctx, map[string]any{"event": "plan_limit", "lane": lane, "task": t.ID})
+			}
+			var he *planHTTPError
+			if backend == nil && errors.As(err, &he) && (he.status == 403 || he.status == 503) {
+				r.mu.Lock()
+				if r.planFatal == nil {
+					r.planFatal = err
+				}
+				r.mu.Unlock()
+				r.drain()
+			}
 			entry["error"] = err.Error()
-			r.log(entry)
+			r.logAttempt(ctx, entry)
+			if backend != nil && ctx.Err() == nil && transientModelFailure(comp, err) && !errors.Is(err, errBackendBudget) && !errors.Is(err, errRunBudget) {
+				err = fmt.Errorf("%w: %v", errBackendUnavailable, err)
+			}
 			return "", verdict, err
 		}
 		response = comp.Message.Content
@@ -239,10 +299,10 @@ func (r *runState) review(ctx context.Context, f *FS, t task, file string, lane,
 				verdict = m[1]
 			}
 			entry["verdict"] = verdict
-			r.log(entry)
+			r.logAttempt(ctx, entry)
 			break
 		}
-		r.log(entry)
+		r.logAttempt(ctx, entry)
 		if comp.Finish == "length" {
 			break
 		}
@@ -250,17 +310,24 @@ func (r *runState) review(ctx context.Context, f *FS, t task, file string, lane,
 		for _, call := range comp.Message.ToolCalls {
 			start := time.Now()
 			result := reviewRead(ctx, f, call)
-			r.log(map[string]any{"event": "tool", "lane": lane, "task": t.ID, "attempt": attempt, "turn": turn, "review_turn": n, "tool": call.Function.Name, "duration_ms": time.Since(start).Milliseconds()})
+			r.logAttempt(ctx, map[string]any{"event": "tool", "lane": lane, "task": t.ID, "attempt": attempt, "turn": turn, "review_turn": n, "tool": call.Function.Name, "duration_ms": time.Since(start).Milliseconds()})
 			messages = append(messages, Message{Role: "tool", ToolCallID: call.ID, Content: result})
 		}
 	}
 	occ.Verdict = verdict
-	if err := r.saveCandidate(t, file, occ); err != nil {
+	if err := r.saveReviewCandidate(t, file, occ); err != nil {
 		return "", verdict, err
 	}
-	r.log(map[string]any{"event": "review_verdict", "lane": lane, "task": t.ID, "attempt": attempt, "turn": turn, "sha": digest(file), "verdict": verdict})
+	r.logAttempt(ctx, map[string]any{"event": "review_verdict", "lane": lane, "task": t.ID, "attempt": attempt, "turn": turn, "sha": digest(file), "verdict": verdict})
 	if response == "" {
 		response = "review ended without a verdict"
 	}
 	return "Model review (not Lean):\n" + response, verdict, nil
+}
+
+func (r *runState) saveReviewCandidate(t task, file string, occ candidateOccurrence) error {
+	if t.isRead() {
+		return nil
+	}
+	return r.saveCandidate(t, file, occ)
 }

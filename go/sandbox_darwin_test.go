@@ -5,6 +5,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -17,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Include diagnostics even when the child exits successfully but a later
@@ -675,5 +679,156 @@ func TestPlanSandboxProfileOnlyAddsLiteralCredentials(t *testing.T) {
 	}
 	if _, err = planSandboxProfile(base, home, home); err == nil {
 		t.Fatal("credential directory exposed via output")
+	}
+}
+
+func TestSandboxPlanWebSocketPinnedConnection(t *testing.T) {
+	if os.Getenv("AGENTOS_SANDBOX_WS_PROBE") == "1" {
+		o := runOptions{provider: "openai-plan", baseURL: os.Getenv("PROBE_WS_ENDPOINT"), lanes: 1}
+		if err := sandboxClients(&o); err != nil {
+			t.Fatal(err)
+		}
+		client := newModelClient(o.baseURL, "")
+		client.client = o.modelHTTP
+		if err := client.configurePlan(o); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		response, err := wsRequest(client.plan, ctx, []json.RawMessage{planMessage("user", "hello")})
+		if err != nil || response.responseID != "ok" {
+			t.Fatalf("sandboxed WebSocket response: %+v %v", response, err)
+		}
+		return
+	}
+	probe := exec.Command("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true")
+	if data, err := probe.CombinedOutput(); err != nil {
+		if strings.Contains(string(data), "Operation not permitted") {
+			t.Skipf("cannot nest sandbox-exec in this environment: %s", strings.TrimSpace(string(data)))
+		}
+		t.Fatalf("sandbox-exec probe failed: %v: %s", err, data)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("local sockets unavailable: %v", err)
+	}
+	cert, _, der := planTestCertificate(t)
+	serverErrors := make(chan error, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || r.TLS.ServerName != "model.example" || r.URL.Path != "/v1/responses" || r.Header.Get("Authorization") != "Bearer access" {
+			serverErrors <- fmt.Errorf("unexpected TLS or handshake: %s %s", r.Host, r.URL.Path)
+			return
+		}
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			serverErrors <- err
+			return
+		}
+		defer conn.Close()
+		sum := sha1.Sum([]byte(r.Header.Get("Sec-Websocket-Key") + wsGUID))
+		_, err = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", base64.StdEncoding.EncodeToString(sum[:]))
+		if err == nil {
+			err = rw.Flush()
+		}
+		if err != nil {
+			serverErrors <- err
+			return
+		}
+		f := &wsFake{conn, rw.Reader}
+		op, body, err := f.read()
+		if err == nil && (op != 1 || !bytes.Contains(body, []byte(`"response.create"`))) {
+			err = fmt.Errorf("invalid WebSocket request: %s", body)
+		}
+		if err == nil {
+			err = f.write(1, true, completed("ok"))
+		}
+		serverErrors <- err
+	}))
+	server.Listener.Close()
+	server.Listener = listener
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	server.StartTLS()
+	defer server.Close()
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	temp := filepath.Join(dir, "temp")
+	for _, path := range []string{out, temp} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home := filepath.Join(out, "home")
+	planTestCredentials(t, home)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := sandboxProfile(exe, nil, out, temp, port, port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readFD, writeFD, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readFD.Close()
+	cfg := sandboxNetwork{Host: "model.example", Port: port, IPs: []string{"127.0.0.1"}, Roots: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
+	if err := json.NewEncoder(writeFD).Encode(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFD.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/usr/bin/sandbox-exec", "-p", profile, exe, "-test.run=^TestSandboxPlanWebSocketPinnedConnection$")
+	cmd.Env = []string{"HOME=" + home, "TMPDIR=" + temp, "AGENTOS_SANDBOX_NETWORK_FD=3", "AGENTOS_SANDBOX_WS_PROBE=1", "PROBE_WS_ENDPOINT=https://model.example:" + port + "/v1"}
+	cmd.ExtraFiles = []*os.File{readFD}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sandboxed WebSocket: %v: %s", err, output)
+	}
+	select {
+	case err := <-serverErrors:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sandboxed client did not complete its exchange with the fake server")
+	}
+}
+
+func TestSandboxPinsEachNamedBackend(t *testing.T) {
+	roots, err := os.ReadFile("/etc/ssl/cert.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := runOptions{lanes: 4}
+	cfg := sandboxNetwork{Roots: roots, Backends: map[string]sandboxEndpoint{
+		"local": {Host: "127.0.0.1", Port: "18431", IPs: []string{"127.0.0.1"}, KeyFile: "none"},
+		"other": {Host: "127.0.0.1", Port: "18432", IPs: []string{"127.0.0.1"}, KeyFile: "/absolute/key"},
+	}}
+	if err := configureSandboxClients(&o, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, addr, other, key string }{
+		{"local", "127.0.0.1:18431", "127.0.0.1:18432", "none"},
+		{"other", "127.0.0.1:18432", "127.0.0.1:18431", "/absolute/key"},
+	} {
+		settings := o
+		settings.baseURL = "http://" + tc.addr
+		if err := o.sandboxBackend(tc.name, &settings); err != nil || settings.keyFile != tc.key {
+			t.Fatalf("configure %s: key %q, error %v", tc.name, settings.keyFile, err)
+		}
+		tr := settings.modelHTTP.Transport.(*http.Transport)
+		if _, err := tr.DialContext(context.Background(), "tcp", tc.other); err == nil || !strings.Contains(err.Error(), "endpoint denied") {
+			t.Fatalf("%s dial to %s: %v", tc.name, tc.other, err)
+		}
+		settings.baseURL = "http://" + tc.other
+		if err := o.sandboxBackend(tc.name, &settings); err == nil {
+			t.Fatalf("%s accepted different backend URL", tc.name)
+		}
 	}
 }

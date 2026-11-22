@@ -143,7 +143,7 @@ func TestCandidateDedupPriorityAndRetry(t *testing.T) {
 		seen = append(seen, q.Text)
 		if fail {
 			fail = false
-			http.Error(w, "unavailable", 503)
+			http.Error(w, "unavailable", http.StatusInternalServerError)
 			return
 		}
 		json.NewEncoder(w).Encode(checkResult{Accepted: true, Outcome: "accepted"})

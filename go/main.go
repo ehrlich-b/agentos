@@ -59,6 +59,8 @@ func main() {
 		err = parseFakeVLLM(os.Args[2:])
 	case "run":
 		err = parseRun(os.Args[2:])
+	case "canary", "resume":
+		err = parseSpecCommand(os.Args[1], os.Args[2:])
 	case "check-candidates":
 		err = checkCandidatesCommand(os.Args[2:], os.Stdout)
 	case "generate":
@@ -95,5 +97,5 @@ func main() {
 	}
 }
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: agentos {login|logout|models|run|generate|report|check-candidates|image|shell|node|peak|fakeapi|fakevllm}")
+	fmt.Fprintln(os.Stderr, "usage: agentos {login|logout|models|run|canary|resume|generate|report|check-candidates|image|shell|node|peak|fakeapi|fakevllm}")
 }

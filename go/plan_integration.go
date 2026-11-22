@@ -2,13 +2,41 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
+
+type planCacheContextKey struct{}
+
+func (r *runState) planChainContext(ctx context.Context, lane int, task string, attempt int) context.Context {
+	b, _ := json.Marshal([]any{r.runID, lane, task, attempt})
+	sum := sha256.Sum256(b)
+	return context.WithValue(ctx, planCacheContextKey{}, hex.EncodeToString(sum[:]))
+}
+func (r *runState) addPlanJournal(entry map[string]any, comp completion, lane int, task string, turn int) {
+	entry["api_equivalent_usd"] = entry["cost"]
+	entry["transport"] = comp.PlanTransport
+	if comp.PlanTransport == "websocket" {
+		entry["socket_reuse"] = map[bool]string{true: "reused", false: "new"}[comp.ConnectionReused]
+	}
+	entry["previous_response_id_used"] = comp.PlanPreviousUsed
+	if len(comp.PlanDiagnostics) > 0 {
+		entry["responses_failures"] = comp.PlanDiagnostics
+	}
+	if comp.PlanIncludeDropped {
+		_ = r.log(map[string]any{"event": "plan_include_dropped", "lane": lane, "task": task, "turn": turn})
+	}
+	if comp.PlanCacheKeyDropped {
+		_ = r.log(map[string]any{"event": "plan_prompt_cache_key_dropped", "lane": lane, "task": task, "turn": turn})
+	}
+}
 
 func (c *modelClient) configurePlan(o runOptions) error {
 	if o.provider != "openai-plan" {
@@ -26,7 +54,15 @@ func (c *modelClient) configurePlan(o runOptions) error {
 	if _, err := a.load(); err != nil {
 		return errors.New("cannot read plan credentials; run agentos login openai")
 	}
-	c.plan = &planResponseClient{auth: a, endpoint: o.baseURL}
+	transport := o.planTransport
+	if transport == "" {
+		transport = "websocket"
+	}
+	modelHTTP := c.client
+	if o.modelHTTP != nil {
+		modelHTTP = o.modelHTTP
+	}
+	c.plan = &planResponseClient{auth: a, endpoint: o.baseURL, transport: transport, modelHTTP: modelHTTP, headers: c.headers, backendRetries: c.backendRetries, wsSleep: o.planWSSleep, wsDelay: o.planWSDelay}
 	return nil
 }
 
@@ -80,11 +116,22 @@ func (c *modelClient) planRequest(ctx context.Context, body any, canRetry ...fun
 		effort = "low"
 	}
 	var outageStart time.Time
+	streamedRetryUsed := false
+	forceHTTP := false
+	firstTokenTimeout, followup := c.firstTokenWindow(ctx)
+	followupTimeoutRetried := false
+	var lastError error
 	for attempt := 0; ; attempt++ {
+		if c.backendRetries > 0 && attempt >= c.backendRetries {
+			return out, fmt.Errorf("%w: %v", errBackendUnavailable, lastError)
+		}
 		if c.plan.isLimited() {
 			return out, errPlanLimit
 		}
 		if attempt > 0 {
+			if err := chargeModelRetry(ctx, &out); err != nil {
+				return out, err
+			}
 			if len(canRetry) > 0 && !canRetry[0]() {
 				return out, errBoxBudget
 			}
@@ -118,9 +165,27 @@ func (c *modelClient) planRequest(ctx context.Context, body any, canRetry ...fun
 		var mu sync.Mutex
 		var timer *time.Timer
 		streaming := false
-		if c.firstTokenTimeout > 0 {
-			timer = time.AfterFunc(c.firstTokenTimeout, func() { cancel(errors.New("first-token timeout")) })
+		if firstTokenTimeout > 0 {
+			timer = time.AfterFunc(firstTokenTimeout, func() { cancel(errors.New("first-token timeout")) })
 		}
+		requestCtx = context.WithValue(requestCtx, planHandshakeWaitKey{}, func(waitCtx context.Context, delay time.Duration) error {
+			mu.Lock()
+			if timer != nil {
+				timer.Stop()
+			}
+			mu.Unlock()
+			resumeWatchdog := pauseLaneWatchdog(ctx)
+			metricLaneState(ctx, "backoff")
+			err := c.plan.sleepHandshake(waitCtx, delay)
+			metricLaneState(ctx, "waiting_model")
+			resumeWatchdog()
+			mu.Lock()
+			if err == nil && timer != nil {
+				timer.Reset(firstTokenTimeout)
+			}
+			mu.Unlock()
+			return err
+		})
 		onRead := func() {
 			laneProgress(ctx)
 			mu.Lock()
@@ -144,7 +209,21 @@ func (c *modelClient) planRequest(ctx context.Context, body any, canRetry ...fun
 				timer = time.AfterFunc(c.streamIdleTimeout, func() { cancel(errors.New("stream-idle timeout")) })
 			}
 		}
-		response, dropped, e := c.plan.request(requestCtx, model, effort, instructions, input, tools, onToken, onRead)
+		var response planResponse
+		var dropped bool
+		var e error
+		out.PlanTransport = c.plan.transport
+		if c.plan.transport == "websocket" && !forceHTTP {
+			response, dropped, e = c.plan.requestWebSocket(requestCtx, model, effort, instructions, input, tools, onToken, onRead)
+		} else {
+			out.PlanTransport = "http"
+			response, dropped, e = c.plan.request(requestCtx, model, effort, instructions, input, tools, onToken, onRead)
+		}
+		if response.httpFallback {
+			forceHTTP = true
+			out.PlanTransport = "http"
+		}
+		out.PlanPreviousUsed = out.PlanPreviousUsed || response.previousUsed
 		cause := context.Cause(requestCtx)
 		release()
 		mu.Lock()
@@ -154,6 +233,11 @@ func (c *modelClient) planRequest(ctx context.Context, body any, canRetry ...fun
 		mu.Unlock()
 		cancel(nil)
 		out.PlanIncludeDropped = out.PlanIncludeDropped || dropped
+		out.PlanCacheKeyDropped = out.PlanCacheKeyDropped || response.cacheKeyDropped
+		if e != nil && len(response.diagnostics) == 0 {
+			response.diagnostics = append(response.diagnostics, planDiagnostic{TerminalEvent: "request_error", ErrorMessage: truncatePlanMessage(c.plan.auth.redact(e.Error()).(string)), LastEvents: []string{}})
+		}
+		out.PlanDiagnostics = append(out.PlanDiagnostics, response.diagnostics...)
 		out.HTTPStatus = response.httpStatus
 		out.ConnectionID = response.connectionID
 		out.ConnectionIDs = append(out.ConnectionIDs, response.connectionIDs...)
@@ -207,6 +291,28 @@ func (c *modelClient) planRequest(ctx context.Context, body any, canRetry ...fun
 		if e == nil {
 			return out, nil
 		}
+		lastError = e
+		if ctx.Err() == nil && followup && cause != nil && cause.Error() == "first-token timeout" {
+			if followupTimeoutRetried {
+				return out, cause
+			}
+			followupTimeoutRetried = true
+			out.RetryReasons = append(out.RetryReasons, "timeout")
+			continue
+		}
+		if response.httpStatus == 200 && (len(response.eventTypes) > 0 || errors.Is(e, errIncompleteSSE)) {
+			var se *planStreamError
+			retryable := errors.Is(e, errIncompleteSSE) || errors.As(e, &se) && !strings.Contains(strings.ToLower(se.kind), "invalid_request") && !strings.Contains(strings.ToLower(se.code), "invalid_request") && planServerCode(se.code)
+			if errors.Is(e, errPlanLimit) || ctx.Err() != nil || !retryable || streamedRetryUsed {
+				return out, e
+			}
+			streamedRetryUsed = true
+			out.RetryReasons = append(out.RetryReasons, "responses_error")
+			continue
+		}
+		if streamedRetryUsed {
+			return out, e
+		}
 		if cause != nil {
 			e = cause
 		}
@@ -217,7 +323,15 @@ func (c *modelClient) planRequest(ctx context.Context, body any, canRetry ...fun
 		if errors.As(e, &ae) {
 			return out, e
 		}
+		var handshake *planHandshakeError
+		if errors.As(e, &handshake) {
+			return out, e
+		}
 		var he *planHTTPError
+		if c.backendRetries > 0 && transientModelFailure(out, e) {
+			out.RetryReasons = append(out.RetryReasons, "responses_error")
+			continue
+		}
 		if errors.As(e, &he) && (he.status == 401 || he.status == 403 || he.status == 503 || he.status < 500 && he.status != 429) {
 			return out, e
 		}
