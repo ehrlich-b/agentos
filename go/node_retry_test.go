@@ -78,7 +78,7 @@ func TestGenerateNodeBusyRecovery(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(checkResult{Outcome: "error", ErrorCount: 1})
 	})}}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	if len(delays) != 4 || delays[0] < time.Second || delays[0] > 1500*time.Millisecond || delays[1] < 2*time.Second || delays[1] > 3*time.Second {
@@ -130,7 +130,7 @@ func TestGenerateNodeBusyDeadlineDoesNotCountAsRejection(t *testing.T) {
 				}
 				_ = json.NewEncoder(w).Encode(elabResult{Outcome: "sorry_only"})
 			})}}
-			if err := generateCommand(context.Background(), o); err != nil {
+			if err := runTauCetiGeneration(t, o); err != nil {
 				t.Fatal(err)
 			}
 			var tool, end map[string]any
@@ -196,6 +196,7 @@ func TestRunNodeBusyRecovery(t *testing.T) {
 	})
 	now := time.Now()
 	o := runOptions{tasks: tasks, image: image, out: out, keyFile: key, baseURL: "http://model", leanURL: "http://node", modelHTTP: &http.Client{Transport: testTransport{model}}, nodeHTTP: &http.Client{Transport: testTransport{node}}, lanes: 1, attempts: 1, maxTokens: 1024, maxTurns: 5, budget: 1, allowPeak: true}
+	o.leanRetryMax = defaultLeanRetryMax
 	o.nodeNow = func() time.Time { return now }
 	o.nodeSleep = func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }
 	if err := runCommand(context.Background(), o); err != nil {
@@ -212,12 +213,79 @@ func TestRunNodeBusyRecovery(t *testing.T) {
 		if e["event"] == "run_end" {
 			end = e
 		}
-		if e["event"] == "error" {
+		if oneOf(str(e["event"]), "error", "node_down", "node_up") {
 			t.Fatalf("run error: %v", e)
 		}
 	}
 	if end["node_busy_waits"] != float64(1) || end["node_busy_wait_ms"].(float64) < 1000 {
 		t.Fatalf("run counters: %v", end)
+	}
+}
+
+func TestLeanSearchNodeBusyRecovery(t *testing.T) {
+	image, key, tasks := integrationFixtures(t, 1)
+	out := filepath.Join(t.TempDir(), "out")
+	model := newFakeAPI([]fakeRule{
+		{Turn: 1, Tool: "edit_file", Arguments: json.RawMessage(`{"path":"Proof.lean","old_string":"sorry","new_string":"exact?"}`)},
+		{Turn: 2, Tool: "lean_search", Arguments: json.RawMessage(`{}`)},
+		{Turn: 3, Tool: "finish", Arguments: json.RawMessage(`{"status":"stuck"}`)},
+	}, fakeChaos{})
+	const suggestion = "Try this: exact True.intro"
+	modelSawSuggestion := false
+	modelHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		modelSawSuggestion = modelSawSuggestion || strings.Contains(string(body), suggestion)
+		req.Body = io.NopCloser(strings.NewReader(string(body)))
+		model.ServeHTTP(w, req)
+	})
+	calls := 0
+	node := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls++
+		var body checkRequest
+		if err := json.NewDecoder(req.Body).Decode(&body); req.URL.Path != "/search" || err != nil || !strings.Contains(body.Text, "exact?") {
+			t.Errorf("search request %d to %s: %+v, %v", calls, req.URL.Path, body, err)
+		}
+		if calls <= 2 {
+			http.Error(w, "node busy", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(searchResult{Output: suggestion})
+	})
+	now := time.Now()
+	start := now
+	o := runOptions{tasks: tasks, image: image, out: out, keyFile: key, baseURL: "http://model", leanURL: "http://node", modelHTTP: &http.Client{Transport: testTransport{modelHandler}}, nodeHTTP: &http.Client{Transport: testTransport{node}}, lanes: 1, attempts: 1, maxTokens: 1024, maxTurns: 5, budget: 1, allowPeak: true, searchTool: true}
+	o.nodeNow = func() time.Time { return now }
+	o.nodeSleep = func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }
+	if err := runCommand(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 {
+		t.Fatalf("search requests = %d, want 3", calls)
+	}
+	waitMS := float64(now.Sub(start).Milliseconds())
+	waits := 0
+	var tool, end map[string]any
+	for _, e := range readBusyJournal(t, out) {
+		switch e["event"] {
+		case "node_busy_wait":
+			waits++
+			if e["endpoint"] != "/search" || e["tries"] != float64(3) || e["wait_ms"] != waitMS || waitMS < 3000 {
+				t.Fatalf("search wait event: %v", e)
+			}
+		case "tool":
+			if e["tool"] == "lean_search" {
+				tool = e
+			}
+		case "run_end":
+			end = e
+		}
+	}
+	if waits != 1 || !modelSawSuggestion || tool["result_class"] != "ok" || end["node_busy_waits"] != float64(1) || end["node_busy_wait_ms"] != waitMS {
+		t.Fatalf("search waits = %d, model saw suggestion = %t, tool = %v, run end = %v", waits, modelSawSuggestion, tool, end)
 	}
 }
 

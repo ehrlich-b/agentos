@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -227,12 +228,14 @@ func TestReviewFlexHungAcceptedRequestCancelsWithoutResubmission(t *testing.T) {
 	journal, _ := os.Create(filepath.Join(out, "journal"))
 	defer journal.Close()
 	r := &runState{opts: runOptions{provider: "sail", sailTier: "flex", out: out, model: "fake", longStart: true, reviewMaxTurns: 2, reviewMaxTokens: 100, budget: 1}, client: c, journal: journal, admission: make(chan struct{}, 1), drained: make(chan struct{})}
-	ctx := newRequestChain(context.Background())
-	ctx = nextChainRequest(ctx)
-	_, _, err := r.review(ctx, nil, task{ID: "task"}, "theorem foo : True := by trivial", 1, 1, 1, &Usage{}, new(float64))
-	if err == nil || !strings.Contains(err.Error(), "queue timeout") || submits.Load() != 1 || cancels.Load() != 1 {
-		t.Fatalf("err %v submits %d cancels %d", err, submits.Load(), cancels.Load())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := newRequestChain(context.Background())
+		ctx = nextChainRequest(ctx)
+		_, _, err := r.review(ctx, nil, task{taskInput: taskInput{proofTaskInput: proofTaskInput{ID: "task"}}}, "theorem foo : True := by trivial", 1, 1, 1, &Usage{}, new(float64))
+		if err == nil || !strings.Contains(err.Error(), "queue timeout") || submits.Load() != 1 || cancels.Load() != 1 {
+			t.Fatalf("err %v submits %d cancels %d", err, submits.Load(), cancels.Load())
+		}
+	})
 }
 
 func TestReviewResponseTimeoutAndRetry(t *testing.T) {
@@ -283,7 +286,7 @@ func TestReviewResponseTimeoutAndRetry(t *testing.T) {
 			r := &runState{opts: runOptions{provider: provider, sailTier: "flex", out: out, model: "fake", longStart: true, reviewMaxTurns: 2, reviewMaxTokens: 100, budget: 1}, client: c, journal: journal, admission: make(chan struct{}, 1), drained: make(chan struct{})}
 			ctx := newRequestChain(context.Background())
 			ctx = nextChainRequest(ctx)
-			result, verdict, err := r.review(ctx, nil, task{ID: "task"}, "theorem foo : True := by trivial", 1, 1, 1, &Usage{}, new(float64))
+			result, verdict, err := r.review(ctx, nil, task{taskInput: taskInput{proofTaskInput: proofTaskInput{ID: "task"}}}, "theorem foo : True := by trivial", 1, 1, 1, &Usage{}, new(float64))
 			if err != nil || verdict != "likely-ok" || !strings.Contains(result, "Model review (not Lean)") || calls.Load() != 2 {
 				t.Fatalf("result %q verdict %q calls %d err %v", result, verdict, calls.Load(), err)
 			}
@@ -311,8 +314,10 @@ func TestPlanReviewerLimitDrainsRun(t *testing.T) {
 	}
 	defer journal.Close()
 	r := &runState{opts: runOptions{provider: "openai-plan", out: out, model: "gpt-6-luna", reviewMaxTurns: 2, reviewMaxTokens: 100, budget: 1, leanTimeout: time.Second}, client: c, journal: journal, admission: make(chan struct{}, 1), drained: make(chan struct{})}
-	_, _, err = r.review(context.Background(), nil, task{ID: "task"}, "theorem foo : True := by trivial", 1, 1, 1, &Usage{}, new(float64))
-	if !errors.Is(err, errPlanLimit) || !r.isDrained() || !c.plan.isLimited() {
-		t.Fatalf("err %v drained %v limited %v", err, r.isDrained(), c.plan.isLimited())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		_, _, err := r.review(context.Background(), nil, task{taskInput: taskInput{proofTaskInput: proofTaskInput{ID: "task"}}}, "theorem foo : True := by trivial", 1, 1, 1, &Usage{}, new(float64))
+		if !errors.Is(err, errPlanLimit) || !r.isDrained() || !c.plan.isLimited() {
+			t.Fatalf("err %v drained %v limited %v", err, r.isDrained(), c.plan.isLimited())
+		}
+	})
 }

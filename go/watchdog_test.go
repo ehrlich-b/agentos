@@ -6,18 +6,29 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestWatchdogAbortsAndJournals(t *testing.T) {
 	image, key, tasks := integrationFixtures(t, 1)
-	model := http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) { <-req.Context().Done() })
 	out := filepath.Join(t.TempDir(), "out")
-	o := runOptions{tasks: tasks, image: image, out: out, keyFile: key, baseURL: "http://model", modelHTTP: &http.Client{Transport: testTransport{model}}, nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}, lanes: 1, attempts: 1, maxTokens: 1024, maxTurns: 10, budget: 1, stallTimeout: 25 * time.Millisecond}
-	if err := runCommand(context.Background(), o); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var started atomic.Bool
+		model := http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+			started.Store(true)
+			<-req.Context().Done()
+		})
+		o := runOptions{tasks: tasks, image: image, out: out, keyFile: key, baseURL: "http://model", modelHTTP: &http.Client{Transport: testTransport{model}}, nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}, lanes: 1, attempts: 1, maxTokens: 1024, maxTurns: 10, budget: 1, stallTimeout: 25 * time.Millisecond}
+		if err := runCommand(context.Background(), o); err != nil {
+			t.Fatal(err)
+		}
+		if !started.Load() {
+			t.Fatal("model request never started")
+		}
+	})
 	b, err := os.ReadFile(filepath.Join(out, "journal.jsonl"))
 	if err != nil {
 		t.Fatal(err)
@@ -28,14 +39,20 @@ func TestWatchdogAbortsAndJournals(t *testing.T) {
 }
 
 func TestWatchdogProgressAndStop(t *testing.T) {
-	ctx, w := startLaneWatchdog(context.Background(), time.Second)
-	laneProgress(ctx)
-	if w.stop() {
-		t.Fatal("watchdog fired early")
-	}
-	select {
-	case <-ctx.Done():
-	default:
-		t.Fatal("watchdog stop must release context")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w := startLaneWatchdog(context.Background(), time.Second)
+		defer w.stop()
+		time.Sleep(750 * time.Millisecond)
+		laneProgress(ctx)
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		if w.stop() {
+			t.Fatal("watchdog fired at its original deadline after progress")
+		}
+		select {
+		case <-ctx.Done():
+		default:
+			t.Fatal("watchdog stop must release context")
+		}
+	})
 }

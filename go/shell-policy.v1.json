@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "shell-reentry",
+      "commands": [".", "eval", "source", "exec", "builtin", "trap"],
+      "when": "always",
+      "message": "unsupported shell re-entry"
+    },
+    {
+      "id": "shell-alias",
+      "commands": ["alias", "unalias"],
+      "when": "always",
+      "message": "unsupported shell alias"
+    },
+    {
+      "id": "git-configuration",
+      "commands": ["git"],
+      "when": "argument_prefix",
+      "prefixes": ["-c", "--config-env", "--exec-path"],
+      "message": "unsupported Git configuration override"
+    },
+    {
+      "id": "tainted-executable",
+      "when": "generated_command",
+      "message": "unsupported executable selected by a traversal result"
+    },
+    {
+      "id": "tainted-effect",
+      "commands": ["cd", "pushd", "popd", "mkdir", "touch", "rm", "cp", "mv", "tee", "sed", "lean_check"],
+      "when": "expanded_command",
+      "message": "unsupported effect selected by expanded data"
+    },
+    {
+      "id": "tainted-shell-code",
+      "commands": ["bash", "sh"],
+      "when": "expanded_arguments",
+      "message": "unsupported shell code from expanded data"
+    }
+  ]
+}

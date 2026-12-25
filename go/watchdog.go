@@ -17,6 +17,16 @@ type laneWatchdog struct {
 	paused         int
 }
 
+func laneWatchdogDeadline(ctx context.Context) (time.Time, bool) {
+	w, _ := ctx.Value(watchdogKey{}).(*laneWatchdog)
+	if w == nil {
+		return time.Time{}, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.deadline, !w.stopped && w.paused == 0
+}
+
 func startLaneWatchdog(parent context.Context, timeout time.Duration) (context.Context, *laneWatchdog) {
 	ctx, cancel := context.WithCancel(parent)
 	w := &laneWatchdog{cancel: cancel, timeout: timeout, deadline: time.Now().Add(timeout)}

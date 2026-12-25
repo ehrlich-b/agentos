@@ -33,7 +33,7 @@ func TestOutputLimitContinuation(t *testing.T) {
 				t.Fatal(err)
 			}
 			taskFile := filepath.Join(dir, "tasks")
-			row, _ := json.Marshal(task{ID: "one", Path: "Proof.lean", File: "theorem foo : True := by\n  sorry\n", Decl: "foo"})
+			row, _ := json.Marshal(taskInput{proofTaskInput: proofTaskInput{ID: "one", Path: "Proof.lean", File: "theorem foo : True := by\n  sorry\n", Decl: "foo"}})
 			if err := os.WriteFile(taskFile, append(row, '\n'), 0600); err != nil {
 				t.Fatal(err)
 			}

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -267,6 +270,165 @@ func TestSandboxRunIntegration(t *testing.T) {
 	}
 }
 
+func TestSandboxInflightFileStartup(t *testing.T) {
+	probe := exec.Command("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true")
+	if output, err := probe.CombinedOutput(); err != nil {
+		if strings.Contains(string(output), "Operation not permitted") {
+			t.Skipf("cannot nest sandbox-exec in this environment: %s", strings.TrimSpace(string(output)))
+		}
+		t.Fatalf("sandbox-exec probe failed: %v: %s", err, output)
+	}
+	bin := filepath.Join(t.TempDir(), "agentos")
+	build := exec.Command("go", "build", "-p", "2", "-mod=vendor", "-o", bin, ".")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v: %s", err, output)
+	}
+	for _, tc := range []struct {
+		name  string
+		err   syscall.Errno
+		limit int
+	}{
+		{"relative-path", 0, 1},
+		{"regular-file", syscall.ENOTDIR, 2},
+		{"unsearchable-directory", syscall.EACCES, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.err == syscall.EACCES && os.Geteuid() == 0 {
+				t.Skip("permission fixture requires an unprivileged user")
+			}
+			dir, err := canonicalExisting(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "limit")
+			flagPath := "limit"
+			if tc.err == 0 {
+				followWrite(t, path, "1\n", false)
+			} else {
+				blocked := filepath.Join(dir, tc.name)
+				if tc.err == syscall.ENOTDIR {
+					err = os.WriteFile(blocked, nil, 0600)
+				} else {
+					err = os.Mkdir(blocked, 0000)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.err == syscall.EACCES {
+					t.Cleanup(func() {
+						if err := os.Chmod(blocked, 0700); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+				path = filepath.Join(blocked, "child", "limit")
+				flagPath = path
+				if _, err := os.Stat(filepath.Dir(path)); !errors.Is(err, tc.err) {
+					t.Fatalf("fixture parent lookup: got %v, want %v", err, tc.err)
+				}
+			}
+			var rows strings.Builder
+			for i := range 4 {
+				fmt.Fprintf(&rows, `{"id":"read-%d","kind":"read","prompt":"Answer true","schema":{"type":"boolean"}}`+"\n", i)
+			}
+			image, tasks, out := followTestFiles(t, rows.String())
+			followWrite(t, tasks+".done", "", false)
+			started := make(chan struct{}, 4)
+			release := make(chan struct{})
+			releaseAll := sync.OnceFunc(func() { close(release) })
+			respond := followTestModel(func(string) {}, fakeRule{Turn: 1, Tool: "submit_answer", Arguments: json.RawMessage(`{"answer":true}`)})
+			model := sandboxModelServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				select {
+				case <-release:
+				case <-req.Context().Done():
+					return
+				case started <- struct{}{}:
+				}
+				select {
+				case <-req.Context().Done():
+				case <-release:
+					respond.ServeHTTP(w, req)
+				}
+			}))
+			defer model.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, bin, "run", "--tasks-follow", "--tasks", tasks, "--image", image, "--out", out,
+				"--lanes", "4", "--max-inflight", "2", "--max-inflight-file", flagPath,
+				"--key-file", "none", "--base-url", model.URL, "--allow-peak", "--budget-usd", "1")
+			// Only the launcher starts here. The child starts in out.
+			cmd.Dir = dir
+			profile := sandboxProfileCapture(t)
+			cmd.Env = append(os.Environ(), "AGENTOS_SANDBOX_DEBUG_PROFILE="+profile)
+			var output []byte
+			sandboxFailureDiagnostics(t, out, &output)
+			var runErr error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				output, runErr = cmd.CombinedOutput()
+			}()
+			defer func() {
+				releaseAll()
+				<-done
+			}()
+			for i := range tc.limit {
+				select {
+				case <-started:
+				case <-done:
+					t.Fatalf("sandboxed follow exited after %d requests: %v", i, runErr)
+				case <-ctx.Done():
+					t.Fatalf("timed out waiting for request %d of %d: %v", i+1, tc.limit, ctx.Err())
+				}
+			}
+			select {
+			case <-started:
+				t.Fatalf("model request %d arrived while %d requests were held at the startup cap", tc.limit+1, tc.limit)
+			case <-done:
+				t.Fatalf("sandboxed follow exited with %d requests held: %v", tc.limit, runErr)
+			case <-time.After(time.Second):
+			}
+			releaseAll()
+			<-done
+			if runErr != nil {
+				t.Fatalf("sandboxed follow startup: %v", runErr)
+			}
+			answers, err := readAnswers(out, false)
+			if err != nil || len(answers) != 4 {
+				t.Fatalf("got %d answers, want 4: %v", len(answers), err)
+			}
+			data, err := os.ReadFile(profile)
+			if err != nil || !bytes.Contains(data, []byte("(allow file-read* (literal "+sbQuote(path)+"))")) {
+				t.Fatalf("sandbox profile missing literal limit path %q: %v", path, err)
+			}
+			journal, err := os.Open(filepath.Join(out, "journal.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer journal.Close()
+			entries := json.NewDecoder(journal)
+			for {
+				var entry struct {
+					Event, Path, Error string
+					Old, New           int
+				}
+				if err := entries.Decode(&entry); err != nil {
+					t.Fatalf("missing startup inflight journal event for %q: %v", path, err)
+				}
+				if tc.err == 0 && entry.Event == "inflight_limit" && entry.Old == 2 && entry.New == 1 {
+					t.Log("Held one model request from the relative limit file, completed all four tasks, and journaled the cap change from 2 to 1")
+					break
+				}
+				if tc.err != 0 && entry.Event == "inflight_file_error" && entry.Path == path && entry.Error != "" {
+					t.Logf("Held two model requests at startup, completed all four tasks, and journaled: %s", entry.Error)
+					break
+				}
+			}
+		})
+	}
+}
+
 func TestGenerateSandboxIntegration(t *testing.T) {
 	probe := exec.Command("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true")
 	if data, err := probe.CombinedOutput(); err != nil {
@@ -346,7 +508,11 @@ func TestGenerateSandboxIntegration(t *testing.T) {
 	}
 	out := filepath.Join(dir, "out")
 	profilePath := sandboxProfileCapture(t)
-	cmd := exec.Command(bin, "generate", "--items", items, "--image", image, "--out", out, "--lanes", "1", "--max-tokens", "1024", "--max-turns", "5", "--budget-usd", "1", "--key-file", key, "--node-secret-file", secret, "--base-url", model.URL, "--lean-url", node.URL, "--allow-peak")
+	specFile, err := canonicalExisting(tauCetiSpecFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "generate", "--spec", specFile, "--items", items, "--image", image, "--out", out, "--lanes", "1", "--max-tokens", "1024", "--max-turns", "5", "--budget-usd", "1", "--key-file", key, "--node-secret-file", secret, "--base-url", model.URL, "--lean-url", node.URL, "--allow-peak")
 	cmd.Dir = filepath.Dir(dir)
 	cmd.Env = append(os.Environ(), "AGENTOS_SANDBOX_DEBUG_PROFILE="+profilePath)
 	var output []byte
@@ -526,6 +692,34 @@ func TestSandboxPinnedLoopbackHTTP1(t *testing.T) {
 	if err != nil || string(data) != "HTTP/1.1" {
 		t.Fatalf("loopback response %q: %v", data, err)
 	}
+}
+
+func TestSandboxPinnedModelLiveInflight(t *testing.T) {
+	t.Parallel()
+	testMaxInflightFileLive(t, func(cmd *exec.Cmd, model *httptest.Server) {
+		host, port, err := net.SplitHostPort(model.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsServer := httptest.NewTLSServer(nil)
+		roots := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsServer.Certificate().Raw})
+		tlsServer.Close()
+
+		config, err := os.Create(filepath.Join(t.TempDir(), "network.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { config.Close() })
+		if err := json.NewEncoder(config).Encode(sandboxNetwork{Host: host, Port: port, IPs: []string{host}, Roots: roots}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Seek(0, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		// Install the pinned client through the sandbox child's network descriptor.
+		cmd.ExtraFiles = []*os.File{config}
+		cmd.Env = append(cmd.Env, "AGENTOS_SANDBOX_NETWORK_FD=3")
+	})
 }
 
 func TestSandboxProfileAndClientRules(t *testing.T) {

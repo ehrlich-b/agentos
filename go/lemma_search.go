@@ -47,11 +47,13 @@ func (n *leanNode) search(parent context.Context, req checkRequest) (searchResul
 		return result, fmt.Errorf("proof must contain exact? or apply?")
 	}
 	ctx := context.WithValue(parent, leanOutputLimitKey{}, searchOutputLimit)
-	select {
-	case n.slots <- struct{}{}:
-		defer func() { <-n.slots }()
-	case <-ctx.Done():
+	slot := n.takeSlot(ctx)
+	if slot == 0 {
 		return result, ctx.Err()
+	}
+	defer n.releaseSlot(slot)
+	if worker := n.warmSlot(slot); worker != nil {
+		worker.stop()
 	}
 	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
@@ -67,10 +69,11 @@ func (n *leanNode) search(parent context.Context, req checkRequest) (searchResul
 	if err = os.WriteFile(file, []byte(req.Text), 0600); err != nil {
 		return result, err
 	}
-	output, _, code, err := n.run(ctx, work, file)
+	output, stderr, code, err := n.run(ctx, work, file)
 	if err != nil {
 		return result, err
 	}
+	output += stderr
 	if len(output) > searchOutputLimit {
 		output = output[:searchOutputLimit]
 		for !utf8.ValidString(output) {
@@ -96,7 +99,7 @@ func (r *runState) search(parent context.Context, text, decl string) (searchResu
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := doRequest(client, req)
+	resp, err := r.doNodeRequest(client, req)
 	if err != nil {
 		return result, err
 	}

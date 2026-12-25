@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +29,14 @@ func (r *runState) addPlanJournal(entry map[string]any, comp completion, lane in
 	}
 	entry["previous_response_id_used"] = comp.PlanPreviousUsed
 	if len(comp.PlanDiagnostics) > 0 {
-		entry["responses_failures"] = comp.PlanDiagnostics
+		diagnostics := slices.Clone(comp.PlanDiagnostics)
+		for i := range diagnostics {
+			if diagnostics[i].TerminalEvent == "http_error" {
+				diagnostics[i].ErrorMessage = ""
+				diagnostics[i].ErrorCode = ""
+			}
+		}
+		entry["responses_failures"] = diagnostics
 	}
 	if comp.PlanIncludeDropped {
 		_ = r.log(map[string]any{"event": "plan_include_dropped", "lane": lane, "task": task, "turn": turn})
@@ -168,22 +176,31 @@ func (c *modelClient) planRequest(ctx context.Context, body any, canRetry ...fun
 		if firstTokenTimeout > 0 {
 			timer = time.AfterFunc(firstTokenTimeout, func() { cancel(errors.New("first-token timeout")) })
 		}
-		requestCtx = context.WithValue(requestCtx, planHandshakeWaitKey{}, func(waitCtx context.Context, delay time.Duration) error {
+		pauseTimer := func() func() {
 			mu.Lock()
 			if timer != nil {
 				timer.Stop()
 			}
 			mu.Unlock()
+			return func() {
+				mu.Lock()
+				defer mu.Unlock()
+				if requestCtx.Err() == nil && timer != nil {
+					timer.Reset(firstTokenTimeout)
+				}
+			}
+		}
+		requestCtx = context.WithValue(requestCtx, httpAttemptPauseKey{}, pauseTimer)
+		requestCtx = context.WithValue(requestCtx, planHandshakeWaitKey{}, func(waitCtx context.Context, delay time.Duration) error {
+			resumeTimer := pauseTimer()
 			resumeWatchdog := pauseLaneWatchdog(ctx)
 			metricLaneState(ctx, "backoff")
 			err := c.plan.sleepHandshake(waitCtx, delay)
 			metricLaneState(ctx, "waiting_model")
 			resumeWatchdog()
-			mu.Lock()
-			if err == nil && timer != nil {
-				timer.Reset(firstTokenTimeout)
+			if err == nil {
+				resumeTimer()
 			}
-			mu.Unlock()
 			return err
 		})
 		onRead := func() {
@@ -288,8 +305,8 @@ func (c *modelClient) planRequest(ctx context.Context, body any, canRetry ...fun
 				}
 			}
 		}
-		if e == nil {
-			return out, nil
+		if e == nil || errors.Is(e, errModelResponseTooLarge) {
+			return out, e
 		}
 		lastError = e
 		if ctx.Err() == nil && followup && cause != nil && cause.Error() == "first-token timeout" {

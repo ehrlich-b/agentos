@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -37,14 +36,19 @@ type Usage struct {
 
 // Unmarshal preserves DeepSeek's explicit cache counters when both formats appear.
 func (u *Usage) UnmarshalJSON(b []byte) error {
+	_, err := u.decodeJSON(b)
+	return err
+}
+
+func (u *Usage) decodeJSON(b []byte) (complete bool, err error) {
 	type usageAlias Usage
 	var x usageAlias
 	if err := json.Unmarshal(b, &x); err != nil {
-		return err
+		return false, err
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(b, &fields); err != nil {
-		return err
+		return false, err
 	}
 	if _, hit := fields["prompt_cache_hit_tokens"]; hit {
 		x.PromptDetails = nil
@@ -54,7 +58,13 @@ func (u *Usage) UnmarshalJSON(b []byte) error {
 		x.deepseekCacheFields = true
 	}
 	*u = Usage(x)
-	return nil
+	// Both totals must be explicit before a stream can settle below its reservation.
+	for _, key := range []string{"prompt_tokens", "completion_tokens"} {
+		if value := fields[key]; value == nil || bytes.Equal(value, []byte("null")) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // vLLM returns cache hits in prompt_tokens_details; its streaming final usage
@@ -116,14 +126,29 @@ type ToolCall struct {
 	} `json:"function"`
 }
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	Reasoning  string     `json:"reasoning_content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	planItems  []json.RawMessage
+	Role          string     `json:"role"`
+	Content       string     `json:"content"`
+	Reasoning     string     `json:"reasoning_content"`
+	ToolCalls     []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID    string     `json:"tool_call_id,omitempty"`
+	planItems     []json.RawMessage
+	contextResult contextToolResult
+	omitReasoning bool
 }
+
+func (m Message) MarshalJSON() ([]byte, error) {
+	type wireMessage Message
+	if !m.omitReasoning {
+		return json.Marshal(wireMessage(m))
+	}
+	return json.Marshal(struct {
+		wireMessage
+		Reasoning *string `json:"reasoning_content,omitempty"`
+	}{wireMessage: wireMessage(m)})
+}
+
 type completion struct {
+	usageComplete       bool
 	retryUsage          Usage
 	retryCost           float64
 	FlexAttempts        []flexAttempt `json:"flex_attempts,omitempty"`
@@ -150,20 +175,23 @@ type completion struct {
 
 func parseSSE(r io.Reader) (completion, error) { return parseSSEWithToken(r, nil) }
 func parseSSEWithToken(r io.Reader, token func()) (completion, error) {
+	return parseSSEWithBudget(r, token, 0)
+}
+
+func parseSSEWithBudget(r io.Reader, token func(), budget int64) (completion, error) {
 	var out completion
 	out.Message.Role = "assistant"
 	calls := map[int]*ToolCall{}
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 4096), 8<<20)
-	var data []string
+	scanner := modelSSEScanner(r, 8<<20, budget)
+	var data []byte
 	done := false
 	process := func() error {
 		if len(data) == 0 {
 			return nil
 		}
-		payload := strings.Join(data, "\n")
+		payload := data[1:]
 		data = nil
-		if payload == "[DONE]" {
+		if bytes.Equal(payload, []byte("[DONE]")) {
 			done = true
 			return nil
 		}
@@ -177,14 +205,19 @@ func parseSSEWithToken(r io.Reader, token func()) (completion, error) {
 				} `json:"delta"`
 				Finish string `json:"finish_reason"`
 			} `json:"choices"`
-			Usage *Usage `json:"usage"`
+			Usage json.RawMessage `json:"usage"`
 		}
-		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+		if err := json.Unmarshal(payload, &ev); err != nil {
 			return fmt.Errorf("invalid SSE: %w", err)
 		}
-		if ev.Usage != nil {
-			out.Usage = *ev.Usage
-			out.Usage.normalize()
+		if ev.Usage != nil && !bytes.Equal(ev.Usage, []byte("null")) {
+			var usage Usage
+			complete, err := usage.decodeJSON(ev.Usage)
+			if err != nil {
+				return fmt.Errorf("invalid SSE usage: %w", err)
+			}
+			usage.normalize()
+			out.Usage, out.usageComplete = usage, complete
 		}
 		for _, c := range ev.Choices {
 			out.Message.Content += c.Delta.Content
@@ -217,25 +250,34 @@ func parseSSEWithToken(r io.Reader, token func()) (completion, error) {
 		return nil
 	}
 	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if line == "" {
+		line := bytes.TrimSuffix(scanner.Bytes(), []byte("\r"))
+		if len(line) == 0 {
 			if err := process(); err != nil {
 				return out, err
 			}
+			if done {
+				break
+			}
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
-			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		if field, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			// Keep the first separator so an empty data field still starts an event.
+			data = append(append(data, '\n'), bytes.TrimPrefix(field, []byte(" "))...)
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return out, err
-	}
-	if err := process(); err != nil {
-		return out, err
-	}
 	if !done {
-		return out, errIncompleteSSE
+		if err := scanner.Err(); err != nil {
+			if errors.Is(err, errModelResponseTooLarge) {
+				out.Message = Message{Role: "assistant"}
+			}
+			return out, err
+		}
+		if err := process(); err != nil {
+			return out, err
+		}
+		if !done {
+			return out, errIncompleteSSE
+		}
 	}
 	indices := make([]int, 0, len(calls))
 	for i := range calls {
@@ -260,9 +302,10 @@ type modelClient struct {
 	firstTokenTimeout, followupTokenTimeout, streamIdleTimeout time.Duration
 	provider, sailTier                                         string
 	longStart                                                  bool
-	modelRetryMax                                              time.Duration // generate only; zero keeps run behavior
+	modelRetryMax                                              time.Duration // zero uses the default retry policy
 	plan                                                       *planResponseClient
 	flexTiming                                                 *flexTimings
+	subqPermits                                                *subqPermits
 }
 
 func newModelClient(base, key string, limits ...int) *modelClient {
@@ -316,9 +359,61 @@ func (r *uploadReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+type chatRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f chatRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// Keep the client's redirect policy and header handling. A new hop reaches the
+// transport only after the client has decided to follow and closed the prior body.
+func doChatRequest(client *http.Client, req *http.Request, onRedirect func(*http.Request, int64) error) (*http.Response, int, int64, error) {
+	local := *client
+	transport := local.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	var redirectBody *countReader
+	var redirectStatus int
+	local.Transport = chatRoundTripper(func(next *http.Request) (*http.Response, error) {
+		if next.Response != nil {
+			next = next.WithContext(next.Context())
+			var received int64
+			if redirectBody != nil {
+				received = redirectBody.n
+			}
+			redirectStatus = 0
+			if err := onRedirect(next, received); err != nil {
+				if next.Body != nil {
+					next.Body.Close()
+				}
+				return nil, err
+			}
+		}
+		// Keep the accounting on the caller's goroutine even for timed attempts.
+		resp, err := doHTTP(next, transport.RoundTrip)
+		redirectBody = nil
+		if err == nil && resp != nil && resp.Body != nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			redirectStatus = resp.StatusCode
+			redirectBody = &countReader{r: resp.Body}
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{redirectBody, resp.Body}
+		}
+		return resp, err
+	})
+	resp, err := local.Do(req)
+	// A rejected or malformed redirect can leave the last response closed or
+	// unavailable to the caller. Its status and bytes still describe that hop.
+	if err != nil && redirectStatus != 0 {
+		return nil, redirectStatus, redirectBody.n, err
+	}
+	return resp, 0, 0, err
+}
+
 var errBoxBudget = errors.New("box budget gate")
 var errModelRetryExhausted = errors.New("model transport retry window exhausted")
 var errIncompleteSSE = errors.New("incomplete SSE stream")
+var errFirstTokenTimeout = errors.New("first-token timeout")
 
 func outageDelay(attempt int) time.Duration {
 	if attempt > 6 {
@@ -331,10 +426,15 @@ func outageDelay(attempt int) time.Duration {
 	return max/2 + time.Duration(rand.Int63n(int64(max/2)+1))
 }
 
-type httpAttemptObserver func(start bool, id string, try int, started time.Time, status int, outcome string, sent, received int64) error
+type httpAttemptObserver func(start bool, id string, try int, started time.Time, status int, outcome string, sent, received int64, failure *httpErrorFields) error
 type httpAttemptContextKey struct{}
 
 func retryAfter(value string, now time.Time) time.Duration {
+	return min(parseRetryAfter(value, now), 10*time.Minute)
+}
+
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	const maxDuration = time.Duration(1<<63 - 1)
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
@@ -344,8 +444,8 @@ func retryAfter(value string, now time.Time) time.Duration {
 		if n <= 0 {
 			return 0
 		}
-		if n >= 600 {
-			return 10 * time.Minute
+		if err != nil || n > int64(maxDuration/time.Second) {
+			return maxDuration
 		}
 		d = time.Duration(n) * time.Second
 	} else if t, err := http.ParseTime(value); err == nil {
@@ -353,9 +453,6 @@ func retryAfter(value string, now time.Time) time.Duration {
 	}
 	if d < 0 {
 		return 0
-	}
-	if d > 10*time.Minute {
-		return 10 * time.Minute
 	}
 	return d
 }
@@ -370,7 +467,7 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 	out.FirstTokenMS = -1
 	defer func() { out.TotalMS = time.Since(started).Milliseconds() }()
 	defer func() {
-		if err != nil && c.key != "" && strings.Contains(err.Error(), c.key) {
+		if err != nil && !errors.Is(err, errModelResponseTooLarge) && c.key != "" && strings.Contains(err.Error(), c.key) {
 			err = fmt.Errorf("%s", strings.ReplaceAll(err.Error(), c.key, "[redacted]"))
 		}
 	}()
@@ -383,10 +480,39 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 	var outageStart time.Time
 	var requestedDelay time.Duration
 	var doubleBillPending bool
+	bill, _ := ctx.Value(plainBillingKey{}).(*plainBilling)
+	var budgetStopped <-chan struct{}
+	if bill != nil {
+		budgetStopped = bill.run.plainBudget.intake.Done()
+		defer bill.releasePending()
+	}
 	firstTokenTimeout, followup := c.firstTokenWindow(ctx)
 	followupTimeoutRetried := false
-	// Generation holds the current item for transport failures until this window
-	// expires. Other error classes retain the existing request retry policy.
+	admissionContext := func(ctx context.Context) (context.Context, func()) {
+		paceCtx, stopPacing := ctx, func() {}
+		if (c.provider == "meta" || c.subqPermits != nil) && !outageStart.IsZero() {
+			paceCtx, stopPacing = context.WithDeadline(ctx, outageStart.Add(c.modelRetryMax))
+		}
+		endWait := func() {}
+		if bill != nil {
+			paceCtx, endWait = bill.run.plainBudget.waitContext(paceCtx)
+		}
+		return paceCtx, func() {
+			endWait()
+			stopPacing()
+		}
+	}
+	admissionError := func(ctx context.Context, err error) error {
+		if bill != nil && bill.run.plainBudget.intake.Err() != nil {
+			return errRunBudget
+		}
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%w: %v", errModelRetryExhausted, last)
+		}
+		return err
+	}
+	// Hold the current item for transport failures until this window expires.
+	// Other error classes retain the default request retry policy.
 	retryOutage := func(e error, reason string) (bool, error) {
 		if c.backendRetries > 0 {
 			last = e
@@ -406,11 +532,24 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 		out.RetryReasons = append(out.RetryReasons, reason)
 		return true, nil
 	}
+	recordRetry := func(attempt int) {
+		if attempt == 0 {
+			return
+		}
+		out.RetryCount++
+		if doubleBillPending {
+			out.RetryReasons = append(out.RetryReasons, "may_double_bill")
+			doubleBillPending = false
+		}
+	}
 	for attempt := 0; ; attempt++ {
 		if c.backendRetries > 0 && attempt >= c.backendRetries {
 			return out, fmt.Errorf("%w: %v", errBackendUnavailable, last)
 		}
 		if attempt > 0 {
+			if bill != nil {
+				out.Usage, out.Streamed, out.usageComplete = Usage{}, false, false
+			}
 			if err := chargeModelRetry(ctx, &out); err != nil {
 				return out, err
 			}
@@ -441,6 +580,10 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 				timer.Stop()
 				release()
 				return out, ctx.Err()
+			case <-budgetStopped:
+				timer.Stop()
+				release()
+				return out, errRunBudget
 			case <-timer.C:
 				metricLaneState(ctx, "waiting_model")
 				c.metrics.add("agentos_backoff_seconds_total", time.Since(backoffStart).Seconds())
@@ -453,12 +596,40 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 		if attempt > 0 && len(canRetry) > 0 && !canRetry[0]() {
 			return out, errBoxBudget
 		}
-		if attempt > 0 {
-			out.RetryCount++
-			if doubleBillPending {
-				out.RetryReasons = append(out.RetryReasons, "may_double_bill")
-				doubleBillPending = false
+	waitForAdmission:
+		paceCtx, endAdmission := admissionContext(ctx)
+		releasePermit := func() {}
+		var waited time.Duration
+		var err error
+		if c.subqPermits == nil {
+			waited, err = paceHTTPAttempt(paceCtx)
+		} else if bill == nil {
+			releasePermit, waited, err = c.subqPermits.acquire(paceCtx, nil)
+		} else {
+			for {
+				// Wait for budget before taking a shared slot. If settlement
+				// changes what fits, acquire releases the slot before we retry.
+				if err = bill.admit(paceCtx, attempt+1, nil); err != nil {
+					break
+				}
+				releasePermit, waited, err = c.subqPermits.acquire(paceCtx, func(pacer *httpPacer) (time.Duration, error) {
+					return bill.admitPending(paceCtx, pacer)
+				})
+				if !errors.Is(err, errPlainReservationChanged) {
+					break
+				}
 			}
+		}
+		endAdmission()
+		if c.subqPermits != nil && err == nil && ctx.Err() != nil {
+			releasePermit()
+			err = ctx.Err()
+		}
+		if c.subqPermits == nil {
+			recordRetry(attempt)
+		}
+		if err != nil {
+			return out, admissionError(ctx, err)
 		}
 		attemptCtx, cancel := context.WithCancelCause(ctx)
 		resumeFirst := func() {}
@@ -470,8 +641,16 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 		var timerMu sync.Mutex
 		streaming := false
 		var timer *time.Timer
-		if firstTokenTimeout > 0 {
-			timer = time.AfterFunc(firstTokenTimeout, func() { cancel(errors.New("first-token timeout")) })
+		firstTokenRemaining := firstTokenTimeout
+		var firstTokenDeadline time.Time
+		startFirstTokenTimer := func() {
+			if firstTokenTimeout > 0 {
+				firstTokenDeadline = time.Now().Add(firstTokenRemaining)
+				timer = time.AfterFunc(time.Until(firstTokenDeadline), func() { cancel(errFirstTokenTimeout) })
+			}
+		}
+		if bill == nil {
+			startFirstTokenTimer()
 		}
 		stopTimer := func() {
 			releaseFirst()
@@ -521,6 +700,7 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 		}}
 		req, e := http.NewRequestWithContext(httptrace.WithClientTrace(attemptCtx, trace), "POST", c.base+"/chat/completions", bytes.NewReader(raw))
 		if e != nil {
+			releasePermit()
 			stopTimer()
 			return out, e
 		}
@@ -532,34 +712,121 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 		if c.provider == "sail" {
 			req.Header.Set("X-Sail-Completion-Window", c.sailTier)
 		}
-		id, httpStart := newRunID(), time.Now()
-		observer, _ := ctx.Value(httpAttemptContextKey{}).(httpAttemptObserver)
-		if observer != nil {
-			if e := observer(true, id, attempt+1, httpStart, 0, "", 0, 0); e != nil {
-				stopTimer()
-				return out, e
-			}
-		}
-		upload := &uploadReader{r: req.Body}
-		req.Body = struct {
-			io.Reader
-			io.Closer
-		}{upload, req.Body}
-		req.GetBody = nil
-		finishHTTP := func(status int, outcome string, received int64) error {
-			sent := upload.n.Load()
-			out.BytesSent += sent
+		var id string
+		var httpStart time.Time
+		var observer httpAttemptObserver
+		var upload *uploadReader
+		startHTTP := func(req *http.Request, waited time.Duration) error {
+			id, httpStart = newRunID(), time.Now()
+			observer = httpObserver(ctx, waited)
 			if observer != nil {
-				return observer(false, id, attempt+1, httpStart, status, outcome, sent, received)
+				if err := observer(true, id, attempt+1, httpStart, 0, "", 0, 0, nil); err != nil {
+					return err
+				}
 			}
+			body := req.Body
+			if body == nil {
+				body = http.NoBody
+			}
+			// Wrap even an empty redirect body so net/http cannot replay the
+			// request after a wire failure. Retries need their own pacing slot.
+			upload = &uploadReader{r: body}
+			req.Body = struct {
+				io.Reader
+				io.Closer
+			}{upload, body}
+			req.GetBody = nil
 			return nil
 		}
-		resp, e := doRequest(c.client, req)
+		if e := startHTTP(req, waited); e != nil {
+			releasePermit()
+			stopTimer()
+			if errors.Is(e, errPlainReservationChanged) {
+				// Settlement after permit acquisition can invalidate the
+				// reservation. Rejoin admission for this same HTTP try.
+				goto waitForAdmission
+			}
+			return out, e
+		}
+		if c.subqPermits != nil {
+			recordRetry(attempt)
+		}
+		if bill != nil {
+			// Waiting for another call to settle is outside the HTTP timeout.
+			startFirstTokenTimer()
+		}
+		finishHTTP := func(status int, outcome string, received int64, failure *httpErrorFields) error {
+			// Publish settlement before queued callers can take this slot.
+			defer releasePermit()
+			sent := upload.n.Load()
+			upload = nil
+			out.BytesSent += sent
+			var err error
+			if observer != nil {
+				err = observer(false, id, attempt+1, httpStart, status, outcome, sent, received, failure)
+			}
+			if bill != nil {
+				err = errors.Join(err, bill.settle(status, out))
+			}
+			return err
+		}
+		var resp *http.Response
+		var redirectStatus int
+		var redirectBytes int64
+		var redirectErr error
+		if c.subqPermits != nil {
+			// The shared slot follows the transport even on cancellation.
+			// A detached request could still be using it after returning.
+			model := modelHTTPClient(c.client)
+			resp, e = model.Do(req)
+		} else if c.provider == "meta" {
+			resp, redirectStatus, redirectBytes, e = doChatRequest(c.client, req, func(next *http.Request, received int64) error {
+				status := next.Response.StatusCode
+				out.HTTPStatus = status
+				out.BytesReceived += received
+				if redirectErr = finishHTTP(status, fmt.Sprintf("http_%d", status), received, nil); redirectErr != nil {
+					return redirectErr
+				}
+				// Keep the time spent on earlier hops, including their body
+				// drains, and pause the remaining window during admission.
+				if timer != nil {
+					firstTokenRemaining = time.Until(firstTokenDeadline)
+					if !timer.Stop() || firstTokenRemaining <= 0 {
+						cancel(errFirstTokenTimeout)
+						return context.Cause(attemptCtx)
+					}
+				}
+				paceCtx, endAdmission := admissionContext(next.Context())
+				waited, err := paceHTTPAttempt(paceCtx)
+				if err == nil {
+					err = context.Cause(paceCtx)
+				}
+				endAdmission()
+				if err != nil {
+					redirectErr = admissionError(next.Context(), err)
+					return redirectErr
+				}
+				if bill == nil {
+					startFirstTokenTimer()
+				}
+				redirectErr = startHTTP(next, waited)
+				if redirectErr == nil && bill != nil {
+					startFirstTokenTimer()
+				}
+				return redirectErr
+			})
+		} else {
+			resp, e = doModelRequest(c.client, req)
+		}
 		traceMu.Lock()
 		out.ConnectionID = connectionID
 		out.ConnectionIDs = append(out.ConnectionIDs, connectionIDs...)
 		out.ConnectionReused = connectionReused
 		traceMu.Unlock()
+		if redirectErr != nil {
+			stopTimer()
+			return out, redirectErr
+		}
 		if e != nil {
 			cause := context.Cause(attemptCtx)
 			class := "network"
@@ -569,13 +836,21 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 					class = "canceled"
 				}
 			}
-			journalErr := finishHTTP(0, class, 0)
+			var journalErr error
+			if redirectStatus != 0 {
+				out.HTTPStatus = redirectStatus
+				out.BytesReceived += redirectBytes
+				class = fmt.Sprintf("http_%d", redirectStatus)
+			}
+			if upload != nil {
+				journalErr = finishHTTP(redirectStatus, class, redirectBytes, nil)
+			}
 			stopTimer()
 			if journalErr != nil {
 				return out, journalErr
 			}
 			if cause != nil {
-				if ctx.Err() == nil && followup && cause.Error() == "first-token timeout" {
+				if ctx.Err() == nil && followup && errors.Is(cause, errFirstTokenTimeout) {
 					if followupTimeoutRetried {
 						return out, cause
 					}
@@ -602,6 +877,9 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 				}
 				return out, cause
 			}
+			if redirectStatus != 0 {
+				return out, e
+			}
 			last = e
 			if retry, retryErr := retryOutage(e, "network"); retry || retryErr != nil {
 				if retryErr != nil {
@@ -621,11 +899,24 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 		out.HTTPStatus = resp.StatusCode
 		reader := &countReader{r: resp.Body, onRead: onRead}
 		if resp.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(io.LimitReader(reader, 600))
+			b, diagnosticErr := io.ReadAll(io.LimitReader(reader, 600))
+			var failure *httpErrorFields
+			if observer != nil && resp.StatusCode >= 400 {
+				// Keep the original diagnostic and retry scan, and bound the extra journal read.
+				const limit = 64 << 10
+				// Cancel the request to unblock the transport's body read if it stalls.
+				timer := time.AfterFunc(1500*time.Millisecond, func() { cancel(context.DeadlineExceeded) })
+				extra, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(limit-len(b))))
+				timer.Stop()
+				failure = modelHTTPError(resp.StatusCode, resp.Header, append(bytes.Clone(b), extra...))
+				failure.bodyTruncated = diagnosticErr != nil || readErr != nil ||
+					resp.ContentLength > int64(failure.bodyBytes) ||
+					(failure.bodyBytes == limit && resp.ContentLength < 0)
+			}
 			resp.Body.Close()
 			stopTimer()
 			out.BytesReceived += reader.n
-			if err := finishHTTP(resp.StatusCode, fmt.Sprintf("http_%d", resp.StatusCode), reader.n); err != nil {
+			if err := finishHTTP(resp.StatusCode, fmt.Sprintf("http_%d", resp.StatusCode), reader.n, failure); err != nil {
 				return out, err
 			}
 			last = fmt.Errorf("model HTTP status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
@@ -635,6 +926,28 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 			}
 			if resp.StatusCode >= 500 {
 				doubleBillPending = true
+			}
+			// The SubQ preset requires an outage window for capacity errors and bad gateways.
+			capacityLimited := resp.StatusCode == http.StatusTooManyRequests &&
+				(bytes.Contains(b, []byte("model_capacity_unavailable")) ||
+					bytes.Contains(b, []byte("rate_limit_exceeded")) ||
+					bytes.Contains(b, []byte("model_rejected_request")))
+			metaRateLimited := c.provider == "meta" && resp.StatusCode == http.StatusTooManyRequests &&
+				bytes.Contains(b, []byte("rate_limit_exceeded"))
+			if metaRateLimited {
+				requestedDelay = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			}
+			if metaRateLimited || c.provider == "subq" && (capacityLimited || resp.StatusCode == http.StatusBadGateway) {
+				reason := "http_502"
+				if capacityLimited || metaRateLimited {
+					reason = "overloaded"
+				}
+				if retry, retryErr := retryOutage(last, reason); retryErr != nil {
+					return out, retryErr
+				} else if retry {
+					continue
+				}
+				return out, last
 			}
 			if overloaded && (attempt < 3 || (c.health != nil && c.health.status(time.Now()).State == "down")) {
 				out.RetryReasons = append(out.RetryReasons, "overloaded")
@@ -659,27 +972,33 @@ func (c *modelClient) request(ctx context.Context, body any, canRetry ...func() 
 			}
 			return out, last
 		}
-		parsed, e := parseSSEWithToken(reader, onToken)
+		parsed, e := parseSSEWithBudget(reader, onToken, modelResponseBudget(ctx))
 		resp.Body.Close()
 		cause := context.Cause(attemptCtx)
 		stopTimer()
 		out.BytesReceived += reader.n
 		out.Message, out.Usage, out.Finish, out.Streamed = parsed.Message, parsed.Usage, parsed.Finish, parsed.Streamed
+		out.usageComplete = parsed.usageComplete
 		class := "ok"
 		if e != nil {
 			class = "stream"
 		}
-		if cause != nil {
+		if errors.Is(e, errModelResponseTooLarge) {
+			class = modelResponseTooLarge
+		} else if cause != nil {
 			class = "timeout"
 			if ctx.Err() != nil {
 				class = "canceled"
 			}
 		}
-		if err := finishHTTP(resp.StatusCode, class, reader.n); err != nil {
+		if err := finishHTTP(resp.StatusCode, class, reader.n, nil); err != nil {
 			return out, err
 		}
+		if errors.Is(e, errModelResponseTooLarge) {
+			return out, e
+		}
 		if cause != nil {
-			if ctx.Err() == nil && followup && cause.Error() == "first-token timeout" {
+			if ctx.Err() == nil && followup && errors.Is(cause, errFirstTokenTimeout) {
 				if followupTimeoutRetried {
 					return out, cause
 				}

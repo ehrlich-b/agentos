@@ -30,8 +30,14 @@ func markNodeBusyFailure(ctx context.Context, err error) {
 	}
 }
 
-// doNodeRequest retries only overload responses, under the caller's Lean deadline.
 func (r *runState) doNodeRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	return r.retryNodeBusy(req, func(attempt *http.Request) (*http.Response, error) {
+		return doRequest(client, attempt)
+	})
+}
+
+// retryNodeBusy retries overload responses under the caller's Lean deadline.
+func (r *runState) retryNodeBusy(req *http.Request, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
 	ctx := req.Context()
 	sleep := r.opts.nodeSleep
 	if sleep == nil {
@@ -72,7 +78,7 @@ func (r *runState) doNodeRequest(client *http.Client, req *http.Request) (*http.
 			attempt.Body = body
 		}
 		tries++
-		resp, err := doRequest(client, attempt)
+		resp, err := send(attempt)
 		if err != nil {
 			if busy && ctx.Err() != nil {
 				return nil, &nodeBusyError{ctx.Err()}

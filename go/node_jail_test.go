@@ -105,11 +105,14 @@ func TestLeanJailPolicy(t *testing.T) {
 
 func TestLeanJailOutputCap(t *testing.T) {
 	w := &leanOutput{limit: 4}
-	if n, err := w.Write([]byte("abcdef")); n != 6 || err != nil {
+	if n, err := w.Write([]byte("ab")); n != 2 || err != nil {
 		t.Fatalf("write: %d %v", n, err)
 	}
-	if w.buf.String() != "abcd" || !w.exceeded {
-		t.Fatalf("output: %q, exceeded %v", w.buf.String(), w.exceeded)
+	if n, err := (leanStderr{w}).Write([]byte("cdef")); n != 4 || err != nil {
+		t.Fatalf("write stderr: %d %v", n, err)
+	}
+	if w.stdout.String() != "ab" || w.stderr.String() != "cd" || !w.exceeded {
+		t.Fatalf("stdout: %q, stderr: %q, exceeded %v", w.stdout.String(), w.stderr.String(), w.exceeded)
 	}
 }
 
@@ -124,15 +127,11 @@ func TestLeanJailDeadlineReported(t *testing.T) {
 	}
 }
 
-func TestLeanJailNamespaces(t *testing.T) {
+func requireLeanJail(t *testing.T) {
+	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skipf("Linux user and mount namespaces required; running on %s", runtime.GOOS)
 	}
-	testLeanJailNamespaces(t)
-}
-
-func testLeanJailNamespaces(t *testing.T) {
-	t.Helper()
 	for _, name := range []string{"bwrap", "prlimit", "nice", "bash"} {
 		if _, err := exec.LookPath(name); err != nil {
 			t.Skipf("Linux jail test requires %s: %v", name, err)
@@ -145,6 +144,82 @@ func testLeanJailNamespaces(t *testing.T) {
 		}
 		t.Fatalf("namespace probe: %s (%v)", out, err)
 	}
+}
+
+func TestNodeVerdictWithRealLean(t *testing.T) {
+	requireLeanJail(t)
+	elan, err := exec.LookPath("elan")
+	if err != nil {
+		t.Skipf("elan unavailable: %v", err)
+	}
+	installed, err := exec.Command(elan, "toolchain", "list").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolchains := strings.Fields(string(installed))
+	if len(toolchains) == 0 || strings.HasPrefix(string(installed), "no installed toolchains") {
+		t.Skip("no installed Lean toolchain")
+	}
+	toolchain := toolchains[0]
+	version, err := exec.Command(elan, "run", toolchain, "lean", "--version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("installed toolchain %s: %s (%v)", toolchain, version, err)
+	}
+	dir := t.TempDir()
+	base, work, env := filepath.Join(dir, "base"), filepath.Join(dir, "work"), filepath.Join(dir, "env.sh")
+	for _, p := range []string{base, work} {
+		if err := os.Mkdir(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for file, contents := range map[string]string{
+		env:                                   "true\n",
+		filepath.Join(base, "lakefile.toml"):  `name = "verdict_fixture"` + "\n",
+		filepath.Join(base, "lean-toolchain"): toolchain + "\n",
+		filepath.Join(base, "BASE_SHA"):       testBaseSHA + "\n",
+	} {
+		if err := os.WriteFile(file, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Prepare the dependency-free project before mounting it read-only.
+	prepare := exec.Command(elan, "run", toolchain, "lake", "update")
+	prepare.Dir = base
+	if output, err := prepare.CombinedOutput(); err != nil {
+		t.Fatalf("prepare Lean project: %s (%v)", output, err)
+	}
+	// Leave headroom for cold reads of the installed toolchain on a loaded host.
+	t.Setenv("AGENTOS_LEAN_TIMEOUT", "5m")
+	run, err := makeLeanRunner(base, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkedRun := func(ctx context.Context, work, file string) (string, string, int, error) {
+		if filepath.Base(file) == "Axioms.lean" {
+			source, err := os.ReadFile(file)
+			if err != nil || !strings.Contains(string(source), "\nset_option pp.privateNames true in\nset_option pp.fullNames true in #print axioms foo\n") {
+				t.Fatalf("missing axiom query: %v", err)
+			}
+		}
+		return run(ctx, work, file)
+	}
+	n := &leanNode{work: work, run: checkedRun, secret: "test-secret", slots: make(chan struct{}, 1), inflight: map[string]chan struct{}{}}
+	if err := n.loadProvenance(base); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Lean checker toolchain: %s", n.toolchain)
+	// Use the core definitions needed by the proofs and the server's IO markers.
+	const imports = "prelude\nimport Init.System.IO\n\n"
+	for _, tc := range nodeVerdictProofs {
+		t.Run(tc.name, func(t *testing.T) {
+			result := nodeVerdictRequest(t, n, imports+tc.text)
+			assertNodeVerdict(t, result, tc.axioms, tc.report, testBaseSHA, strings.TrimSpace(string(version)))
+		})
+	}
+}
+
+func TestLeanJailNamespaces(t *testing.T) {
+	requireLeanJail(t)
 	dir := t.TempDir()
 	base, elan, work := filepath.Join(dir, "project"), filepath.Join(dir, "elan"), filepath.Join(dir, "check")
 	for _, p := range []string{base, filepath.Join(elan, "bin"), work} {

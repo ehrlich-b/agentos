@@ -25,6 +25,28 @@ func printRunSpec(w io.Writer, s RunSpec) error {
 	return enc.Encode(s)
 }
 
+func (o *runOptions) configureWorldProject() error {
+	if o.worldSpecFile == "" {
+		return nil
+	}
+	source, err := filepath.Abs(o.worldSpecFile)
+	if err != nil {
+		return err
+	}
+	s, err := loadRunSpec(source, nil)
+	if err != nil {
+		return err
+	}
+	o.worldSpecFile, o.worldCWD = source, s.World.CWD
+	if o.image == "" {
+		o.image = s.World.Image
+	}
+	if s.Project != nil {
+		o.project = *s.Project
+	}
+	return nil
+}
+
 func parseSpecCommand(command string, args []string) error {
 	if !specInvocation(args) {
 		if command == "resume" {
@@ -100,6 +122,17 @@ func parseSpecCommand(command string, args []string) error {
 			return err
 		}
 		o.specRun.canaryOnly = saved["phase"] == "canary"
+		flags, err := resumeFlags(o.out)
+		if err != nil {
+			return err
+		}
+		o.golf, _ = flags["golf"].(bool)
+		if value, ok := flags["search_nudge"].(float64); ok {
+			o.searchNudge = int(value)
+		}
+		if value, ok := flags["sorry_goals"].(bool); ok {
+			o.sorryGoals = &value
+		}
 	}
 	if command == "canary" && (spec.Policy == nil || spec.Policy.Canary == nil) {
 		return fmt.Errorf("canary requires policy.canary")
@@ -180,8 +213,8 @@ func dryRunSpec(ctx context.Context, o runOptions) error {
 }
 
 func legacySpecFlagAllowed(name string) bool {
-	return oneOf(name, "check-mode", "review-effort", "review-model", "review-max-tokens", "review-max-turns",
-		"allow-peak", "search-tool", "lean-ssh", "dedupe-file", "model-retry-max",
+	return oneOf(name, "check-mode", "review-effort", "review-model", "review-max-tokens", "review-max-turns", "fidelity-model",
+		"allow-peak", "search-tool", "search-nudge", "golf", "sorry-goals", "lean-ssh", "dedupe-file", "model-retry-max", "lean-retry-max", "lean-stall",
 		"yield-guard", "yield-warmup-submits", "yield-warmup-usd", "yield-window", "max-usd-per-problem", "min-accept-rate",
 		"priority-lanes", "priority-tok-s", "engine-priority")
 }
@@ -192,13 +225,19 @@ func applyLegacySpecFlags(o *runOptions, settings map[string]string) {
 	f.StringVar(&o.checkMode, "check-mode", o.checkMode, "")
 	f.StringVar(&o.reviewEffort, "review-effort", o.reviewEffort, "")
 	f.StringVar(&o.reviewModel, "review-model", o.reviewModel, "")
+	f.StringVar(&o.fidelityModel, "fidelity-model", o.fidelityModel, "")
 	f.IntVar(&o.reviewMaxTokens, "review-max-tokens", o.reviewMaxTokens, "")
 	f.IntVar(&o.reviewMaxTurns, "review-max-turns", o.reviewMaxTurns, "")
 	f.BoolVar(&o.allowPeak, "allow-peak", o.allowPeak, "")
 	f.BoolVar(&o.searchTool, "search-tool", o.searchTool, "")
+	f.IntVar(&o.searchNudge, "search-nudge", o.searchNudge, "")
+	f.BoolVar(&o.golf, "golf", o.golf, "")
+	sorryGoals := f.Bool("sorry-goals", false, "")
 	f.StringVar(&o.ssh, "lean-ssh", o.ssh, "")
 	f.StringVar(&o.dedupeFile, "dedupe-file", o.dedupeFile, "")
 	f.DurationVar(&o.modelRetryMax, "model-retry-max", o.modelRetryMax, "")
+	f.DurationVar(&o.leanRetryMax, "lean-retry-max", o.leanRetryMax, "")
+	f.DurationVar(&o.leanStall, "lean-stall", o.leanStall, "")
 	f.BoolVar(&o.yieldGuard, "yield-guard", o.yieldGuard, "")
 	f.IntVar(&o.yieldWarmupSubmits, "yield-warmup-submits", o.yieldWarmupSubmits, "")
 	f.Float64Var(&o.yieldWarmupUSD, "yield-warmup-usd", o.yieldWarmupUSD, "")
@@ -211,6 +250,9 @@ func applyLegacySpecFlags(o *runOptions, settings map[string]string) {
 	for name, value := range settings {
 		_ = f.Set(name, value)
 	}
+	if _, ok := settings["sorry-goals"]; ok {
+		o.sorryGoals = sorryGoals
+	}
 }
 
 func compileLegacySpec(o runOptions, f *flag.FlagSet) (RunSpec, error) {
@@ -218,7 +260,13 @@ func compileLegacySpec(o runOptions, f *flag.FlagSet) (RunSpec, error) {
 	if mode == "" {
 		mode = "lean"
 		if o.nodeSecretFile == "" && o.command != "generate" {
-			tasks, err := readTasks(o.tasks)
+			var tasks []task
+			var err error
+			if o.tasksFollow {
+				tasks, err = newTaskFileFollower(o.tasks).read()
+			} else {
+				tasks, err = readTasks(o.tasks)
+			}
 			if err == nil {
 				copy := o
 				if runTaskMode(&copy, tasks) == nil {
@@ -233,8 +281,14 @@ func compileLegacySpec(o runOptions, f *flag.FlagSet) (RunSpec, error) {
 	}
 	s := RunSpec{
 		Version: 1, Name: specRunName(o.out, "agentos-"+o.command),
-		World: worldSpec{o.image, access}, Tasks: tasksSpec{File: o.tasks, Profile: profile, Attempts: max(o.attempts, 1)},
+		World: worldSpec{Image: o.image, Access: access, CWD: o.worldCWD}, Tasks: tasksSpec{File: o.tasks, Profile: profile, Attempts: max(o.attempts, 1)},
 		Pool: poolSpec{Affinity: "attempt"}, Policy: &policySpec{},
+	}
+	if o.contextEconomy.enabled() {
+		s.Context = &o.contextEconomy
+	}
+	if o.worldSpecFile != "" {
+		s.Project = &o.project
 	}
 	if mode == "lean" {
 		s.Verifiers = []verifierSpec{{Name: "lean", Type: "lean", URL: o.leanURL, SecretFile: portablePath(o.nodeSecretFile), When: "inline", Authority: "gate", OnReject: "feedback"}}
@@ -376,8 +430,8 @@ func compileLegacySpec(o runOptions, f *flag.FlagSet) (RunSpec, error) {
 		}
 	}
 	legacy := legacySpec{Flags: map[string]string{}}
-	if o.command == "generate" {
-		legacy.Mode = "generate"
+	if oneOf(o.command, "run", "generate") {
+		legacy.Mode = o.command
 	}
 	f.Visit(func(fl *flag.Flag) {
 		if legacySpecFlagAllowed(fl.Name) && !(fl.Name == "check-mode" && oneOf(fl.Value.String(), "lean", "schema")) {

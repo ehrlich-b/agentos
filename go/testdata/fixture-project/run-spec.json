@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "name": "northstar-fixture",
+  "world": {"image": "image.tar.gz", "access": "overlay", "cwd": "/work/workspace/start"},
+  "project": {
+    "root": "/work/workspace/library",
+    "id": "northstar@fixture-v1",
+    "allowed_homes": ["Northstar"],
+    "roadmap_homes": {"notes": "Northstar"}
+  },
+  "tasks": {"file": "roadmap.jsonl", "profile": "lean_proof", "attempts": 1},
+  "backends": [{"name": "fixture", "provider": "openai-compat", "base_url": "http://127.0.0.1", "model": "mock", "auth": {"type": "none"}, "billing": "flat", "max_sessions": 1, "max_inflight": 1}],
+  "pool": {"affinity": "attempt"}
+}

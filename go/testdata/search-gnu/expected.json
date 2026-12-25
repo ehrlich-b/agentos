@@ -1,0 +1,560 @@
+[
+  {
+    "id": "grep-context-before-after",
+    "status": 0,
+    "stdout": "2-alpha\n3:HIT one\n4-gamma\n--\n8-eta\n9:HIT two\n10-iota\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-context-both",
+    "status": 0,
+    "stdout": "first\nalpha\nHIT one\ngamma\ndelta\n--\nzeta\neta\nHIT two\niota\nkappa\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-context-merged",
+    "status": 0,
+    "stdout": "1-first\n2-alpha\n3:HIT one\n4-gamma\n5-delta\n6-epsilon\n7-zeta\n8-eta\n9:HIT two\n10-iota\n11-kappa\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-context-max-count",
+    "status": 0,
+    "stdout": "scan/lines.txt-2-alpha\nscan/lines.txt:3:HIT one\nscan/lines.txt-4-gamma\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-context-max-and-files",
+    "status": 0,
+    "stdout": "selection/a.txt:1:MARK included\n--\nselection/b.log:1:MARK excluded\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-context-across-files",
+    "status": 0,
+    "stdout": "selection/a.txt:MARK included\n--\nselection/b.log:MARK excluded\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-recursive-dot",
+    "status": 0,
+    "stdout": "./dir/sub/target.txt:2:PATTERN recursive\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-recursive-dir",
+    "status": 0,
+    "stdout": "dir/sub/target.txt:2:PATTERN recursive\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-recursive-explicit-dot",
+    "status": 0,
+    "stdout": "./dir/sub/target.txt:2:PATTERN recursive\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-recursive-default-dot",
+    "status": 0,
+    "stdout": "dir/sub/target.txt:2:PATTERN recursive\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-only-matching",
+    "status": 0,
+    "stdout": "2:alpha\n3:alpha\n5:alpha\n5:alpha\n6:alpha\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-only-matching-longest",
+    "status": 0,
+    "stdout": "alpha\nalphabet\nalpha\nalpha\nalpha\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-count",
+    "status": 0,
+    "stdout": "scan/words.txt:4\nscan/literal.txt:0\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-list",
+    "status": 0,
+    "stdout": "scan/words.txt\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-list-without",
+    "status": 0,
+    "stdout": "scan/literal.txt\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-list-without-status",
+    "status": 1,
+    "stdout": "scan/words.txt\nscan/literal.txt\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-word",
+    "status": 0,
+    "stdout": "alpha\nalpha alpha\nalpha-beta\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-word-nonword",
+    "status": 0,
+    "stdout": "@\n@\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-line",
+    "status": 0,
+    "stdout": "alpha\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-ignore-case",
+    "status": 0,
+    "stdout": "Alpha\nalpha\nalphabet\nalpha alpha\nalpha-beta\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-invert",
+    "status": 0,
+    "stdout": "Alpha\nalphabet\nbeta\nA+B\n@ @\nword @inner\nfoo bar\nfinal\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-ere",
+    "status": 0,
+    "stdout": "Alpha\nbeta\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-bre",
+    "status": 0,
+    "stdout": "Alpha\nbeta\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-fixed",
+    "status": 0,
+    "stdout": "a.b\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-multiple-patterns",
+    "status": 0,
+    "stdout": "beta\nA+B\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-newline-patterns",
+    "status": 0,
+    "stdout": "a\nc\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-hide-filenames",
+    "status": 0,
+    "stdout": "MARK included\nMARK excluded\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-show-filename",
+    "status": 0,
+    "stdout": "scan/words.txt:2:alpha\nscan/words.txt:3:alphabet\nscan/words.txt:5:alpha alpha\nscan/words.txt:6:alpha-beta\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-show-stdin-filename",
+    "status": 0,
+    "stdout": "(standard input):alpha\n(standard input):alphabet\n(standard input):alpha alpha\n(standard input):alpha-beta\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-max",
+    "status": 0,
+    "stdout": "scan/words.txt:alpha\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-max-zero",
+    "status": 1,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "id": "grep-include",
+    "status": 0,
+    "stdout": "selection/a.txt:MARK included\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-exclude",
+    "status": 0,
+    "stdout": "selection/a.txt:MARK included\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-filter-last-match",
+    "status": 0,
+    "stdout": "selection/a.txt:MARK included\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-quiet-zero",
+    "status": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "id": "grep-quiet-match-after-error",
+    "status": 0,
+    "stdout": "",
+    "stderr": "grep: missing: No such file or directory\n"
+  },
+  {
+    "id": "grep-quiet-one",
+    "status": 1,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "id": "grep-quiet-two",
+    "status": 2,
+    "stdout": "",
+    "stderr": "grep: missing: No such file or directory\n"
+  },
+  {
+    "id": "grep-binary",
+    "status": 0,
+    "stdout": "",
+    "stderr": "grep: diff/binary: binary file matches\n"
+  },
+  {
+    "id": "find-name",
+    "status": 0,
+    "stdout": "walk/Dir/Deep/needle.txt\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-iname",
+    "status": 0,
+    "stdout": "walk/Dir\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-path",
+    "status": 0,
+    "stdout": "walk/Dir/Deep/needle.txt\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-type-depth",
+    "status": 0,
+    "stdout": "walk/Dir\nwalk/Dir/Deep\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-newer",
+    "status": 0,
+    "stdout": "walk/Dir/Deep/needle.txt\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-empty",
+    "status": 0,
+    "stdout": "empty-directory\nempty-file\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-size",
+    "status": 0,
+    "stdout": "walk/Dir/Deep/needle.txt\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-prune",
+    "status": 0,
+    "stdout": "pruning/keep/shown\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-group",
+    "status": 0,
+    "stdout": "walk/Dir\nwalk/Dir/Deep\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-print0",
+    "status": 0,
+    "stdout": "paths/a space\nfile\u0000",
+    "stderr": ""
+  },
+  {
+    "id": "find-exec-each",
+    "status": 0,
+    "stdout": "<paths/a space\nfile>\n<reference>\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-exec-batch",
+    "status": 0,
+    "stdout": "<paths/a space\nfile>\n<reference>\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-exec-batch-once",
+    "status": 0,
+    "stdout": "files: paths/a space\nfile reference\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-exec-virtual",
+    "status": 0,
+    "stdout": "walk/Dir/Deep/needle.txt:longer\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-exec-each-status",
+    "status": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "id": "find-exec-batch-status",
+    "status": 1,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "id": "find-missing",
+    "status": 1,
+    "stdout": "",
+    "stderr": "find: 'absent': No such file or directory\n"
+  },
+  {
+    "id": "xargs-n-short",
+    "status": 0,
+    "stdout": "row: a\nrow: b\nrow: c\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-n-separated",
+    "status": 0,
+    "stdout": "row: a b\nrow: c d\nrow: e\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-replace",
+    "status": 0,
+    "stdout": "<two words>\n<left  >\n<last>\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-replace-attached",
+    "status": 0,
+    "stdout": "key=two words two words\nkey=last last\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-nul",
+    "status": 0,
+    "stdout": "special\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-nul-batches",
+    "status": 0,
+    "stdout": "<a b>\n<c\nd>\n<>\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-no-run",
+    "status": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-run-empty",
+    "status": 0,
+    "stdout": "once\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-quotes",
+    "status": 0,
+    "stdout": "<a b>\n<c d>\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-child-status",
+    "status": 123,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "id": "diff-normal",
+    "status": 1,
+    "stdout": "1d0\n< drop\n3c2\n< start red\n---\n> start blue\n4a4\n> insert\n14c14\n< end old\n\\ No newline at end of file\n---\n> end new\n",
+    "stderr": ""
+  },
+  {
+    "id": "diff-unified",
+    "status": 1,
+    "stdout": "--- diff/old\t2026-01-01 00:00:00.000000000 +0000\n+++ diff/new\t2026-01-01 00:00:01.000000000 +0000\n@@ -1,7 +1,7 @@\n-drop\n common A\n-start red\n+start blue\n common B\n+insert\n 1\n 2\n 3\n@@ -11,4 +11,4 @@\n 7\n 8\n 9\n-end old\n\\ No newline at end of file\n+end new\n",
+    "stderr": ""
+  },
+  {
+    "id": "diff-add-empty",
+    "status": 1,
+    "stdout": "--- empty-file\t2026-01-01 00:00:00.000000000 +0000\n+++ diff/one\t2026-01-01 00:00:00.000000000 +0000\n@@ -0,0 +1 @@\n+new line\n",
+    "stderr": ""
+  },
+  {
+    "id": "diff-delete",
+    "status": 1,
+    "stdout": "1d0\n< new line\n",
+    "stderr": ""
+  },
+  {
+    "id": "diff-space-label",
+    "status": 1,
+    "stdout": "--- \"diff/with space\"\t2026-01-01 00:00:00.000000000 +0000\n+++ diff/one\t2026-01-01 00:00:00.000000000 +0000\n@@ -1 +1 @@\n-a\n+new line\n",
+    "stderr": ""
+  },
+  {
+    "id": "diff-quiet",
+    "status": 1,
+    "stdout": "Files diff/old and diff/new differ\n",
+    "stderr": ""
+  },
+  {
+    "id": "diff-quiet-same",
+    "status": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "id": "diff-quiet-missing",
+    "status": 2,
+    "stdout": "",
+    "stderr": "diff: diff/missing: No such file or directory\ndiff: diff/missing2: No such file or directory\n"
+  },
+  {
+    "id": "diff-binary",
+    "status": 1,
+    "stdout": "Binary files diff/binary and diff/old differ\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-prune-nested",
+    "status": 0,
+    "stdout": "pruning/keep/shown\n",
+    "stderr": ""
+  },
+  {
+    "id": "diff-style-conflict",
+    "status": 2,
+    "stdout": "",
+    "stderr": "diff: conflicting output style options\ndiff: Try 'diff --help' for more information.\n"
+  },
+  {
+    "id": "find-exec-missing-command",
+    "status": 0,
+    "stdout": "",
+    "stderr": "find: 'agentos-unknown-command': No such file or directory\n"
+  },
+  {
+    "id": "xargs-missing-command",
+    "status": 127,
+    "stdout": "",
+    "stderr": "xargs: agentos-unknown-command: No such file or directory\n"
+  },
+  {
+    "id": "grep-explicit-context",
+    "status": 0,
+    "stdout": "alpha\nHIT one\ngamma\ndelta\n--\neta\nHIT two\niota\nkappa\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-context-last-default",
+    "status": 0,
+    "stdout": "HIT one\ngamma\n--\nHIT two\niota\n",
+    "stderr": ""
+  },
+  {
+    "id": "grep-conflicting-matchers",
+    "status": 2,
+    "stdout": "",
+    "stderr": "grep: conflicting matchers specified\n"
+  },
+  {
+    "id": "grep-repeated-matcher",
+    "status": 0,
+    "stdout": "HIT one\nHIT two\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-empty-archived-child",
+    "status": 0,
+    "stdout": "empty-parent/empty-child\n",
+    "stderr": ""
+  },
+  {
+    "id": "find-exec-missing-path",
+    "status": 0,
+    "stdout": "",
+    "stderr": "find: '/missing/grep': No such file or directory\n"
+  },
+  {
+    "id": "find-exec-batch-missing-path",
+    "status": 1,
+    "stdout": "",
+    "stderr": "find: '/missing/grep': No such file or directory\n"
+  },
+  {
+    "id": "find-exec-nested-search",
+    "status": 0,
+    "stdout": "HIT one\nHIT two\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-missing-path",
+    "status": 127,
+    "stdout": "",
+    "stderr": "xargs: /missing/grep: No such file or directory\n"
+  },
+  {
+    "id": "xargs-missing-path-component",
+    "status": 127,
+    "stdout": "",
+    "stderr": "xargs: /missing/../bin/grep: No such file or directory\n"
+  },
+  {
+    "id": "xargs-nonexecutable-path",
+    "status": 126,
+    "stdout": "",
+    "stderr": "xargs: ./reference: Permission denied\n"
+  },
+  {
+    "id": "xargs-installed-path",
+    "status": 0,
+    "stdout": "reference:timestamp reference\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-replace-child-exit-126",
+    "status": 123,
+    "stdout": "a\nb\n",
+    "stderr": ""
+  },
+  {
+    "id": "xargs-replace-child-exit-127",
+    "status": 123,
+    "stdout": "a\nb\n",
+    "stderr": ""
+  }
+]

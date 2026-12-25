@@ -216,6 +216,15 @@ func checkCandidates(ctx context.Context, dir, leanURL, secret string, slots int
 				_, region, e := validateProof(t.File, c.file, t.Decl)
 				if e == nil {
 					d := filepath.Join(dir, "packets", t.ID)
+					metaBytes, readErr := os.ReadFile(filepath.Join(d, "meta.json"))
+					var existing struct {
+						Verdict string `json:"verdict"`
+					}
+					if readErr == nil && json.Unmarshal(metaBytes, &existing) == nil && existing.Verdict == "kernel_checked" {
+						failures = append(failures, fmt.Sprintf("%s: packet already kernel_checked", t.ID))
+						won[t.ID] = true
+						continue
+					}
 					e = os.MkdirAll(d, 0700)
 					if e == nil {
 						summary := ""

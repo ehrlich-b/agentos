@@ -8,14 +8,16 @@ package interp
 import (
 	"io"
 	"os"
+	"time"
 
 	"golang.org/x/term"
 )
 
-// stdinFile is the runner's standard input. Outside of js/wasm it is
-// always an [*os.File]: the only type that subprocesses can inherit,
-// and one supporting cancellable reads via [os.File.SetReadDeadline].
-type stdinFile = *os.File
+// stdinFile supports cancelling a read when the shell context ends.
+type stdinFile interface {
+	io.ReadCloser
+	SetReadDeadline(time.Time) error
+}
 
 // newPipe returns an OS pipe; both ends are [*os.File] so they can
 // be inherited by subprocesses.
@@ -28,7 +30,7 @@ func newPipe() (stdinFile, *os.File, error) {
 // as an [os.File] is the only way to share a reader with subprocesses.
 func newStdinFile(r io.Reader) (stdinFile, error) {
 	switch r := r.(type) {
-	case *os.File:
+	case stdinFile:
 		return r, nil
 	case nil:
 		return nil, nil
@@ -51,13 +53,14 @@ func newStdinFile(r io.Reader) (stdinFile, error) {
 // as it stops [os.File.SetReadDeadline] from working,
 // which [Runner.readLine] needs to cancel blocking reads.
 func stdinTerminal(stdin stdinFile) (int, bool) {
-	if stdin == nil {
+	file, ok := stdin.(*os.File)
+	if !ok || file == nil {
 		return -1, false
 	}
-	fi, err := stdin.Stat()
+	fi, err := file.Stat()
 	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
 		return -1, false
 	}
-	fd := int(stdin.Fd())
+	fd := int(file.Fd())
 	return fd, term.IsTerminal(fd)
 }

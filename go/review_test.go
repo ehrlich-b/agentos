@@ -19,7 +19,7 @@ func TestReviewAndCheckCandidates(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "run")
 	lane := newFakeAPI([]fakeRule{{Turn: 7, Tool: "finish", Arguments: json.RawMessage(`{"status":"proved","summary":"unused hypothesis h"}`)}}, fakeChaos{})
 	reviewer := newFakeAPI([]fakeRule{
-		{Turn: 1, Tool: "grep", Arguments: json.RawMessage(`{"path":"/work/tauceti/Proof.lean","pattern":"theorem"}`)},
+		{Turn: 1, Tool: "grep", Arguments: json.RawMessage(`{"path":"Proof.lean","pattern":"theorem"}`)},
 		{Turn: 2, LastToolContains: "theorem foo", Text: "VERDICT: likely-ok"},
 	}, fakeChaos{})
 	snapshot, err := os.ReadFile("testdata/prover-review-prompt.txt")
@@ -103,6 +103,12 @@ func TestReviewAndCheckCandidates(t *testing.T) {
 	if err != nil || after.Accepted != 1 || after.TokensPerAccept == nil || after.AcceptedPerSession == nil {
 		t.Fatalf("report after checks: %+v %v", after, err)
 	}
+	c := after.Reconciliation
+	if int64(c.Requests) != lane.snapshot().Requests+reviewer.snapshot().Requests ||
+		c.RequestsOK != c.Requests || c.HTTPStarted != c.Requests || c.HTTPOk != c.Requests ||
+		c.HTTPPending != 0 || c.AttemptsStarted != 1 || c.AttemptsFinished != 1 {
+		t.Fatalf("review report reconciliation: %+v", c)
+	}
 	table.Reset()
 	if err = checkCandidates(context.Background(), out, "http://node", "test secret", 1, nodeClient, &table); err != nil || requests.Load() != 2 {
 		t.Fatalf("resume contacted node: %d %v", requests.Load(), err)
@@ -118,7 +124,7 @@ func TestCandidateDedupPriorityAndRetry(t *testing.T) {
 	defer journal.Close()
 	r := &runState{opts: runOptions{out: dir}, journal: journal}
 	skeleton := "theorem foo : True := by\n  sorry\n"
-	base := task{ID: "a", Path: "a.lean", File: skeleton, Decl: "foo"}
+	base := task{taskInput: taskInput{proofTaskInput: proofTaskInput{ID: "a", Path: "a.lean", File: skeleton, Decl: "foo"}}}
 	first := strings.Replace(skeleton, "sorry", "trivial", 1)
 	second := strings.Replace(skeleton, "sorry", "exact True.intro", 1)
 	if err = r.saveCandidate(base, first, candidateOccurrence{Verdict: "likely-ok"}); err != nil {

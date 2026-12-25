@@ -35,6 +35,7 @@ type roadmapItem struct {
 	LeanHome     string          `json:"lean_home"`
 	TargetModule string          `json:"target_module"`
 	Node         *roadmapNode    `json:"-"`
+	forgeHome    string
 }
 
 type roadmapSketch struct {
@@ -67,12 +68,14 @@ type generator struct {
 	hashes                     map[string]bool
 	perItem, rejections        map[string]int
 	outcomes                   map[string]string
+	sketches                   map[string]map[int]string
 	elabs                      int
 	tasks                      *os.File
 	yield                      *yieldMonitor
+	cancel                     context.CancelCauseFunc
 }
 
-const generatorPrompt = `You create Lean 4 problems for Tau Ceti. Explore the read-only project and Mathlib under /work using bash. Each should be provable within 100 agent turns. Formulate problems; do not prove the target or spend turns proving auxiliary theorems to prepare it. Use existing definitions and lemmas, or formulate a smaller faithful problem when needed. Write each complete file in the virtual filesystem, with module and public import declarations for existing modules, a target docstring citing its source, and exactly one target declaration, last in the file. End the declaration with := sorry: after := write only sorry and whitespace, with no by, tactics, comments, or end commands. Call lean_elab with path and decl, fix all errors and warnings, then call submit_problem with the same path and decl; after any edit, call lean_elab again before submitting. Once lean_elab returns sorry_only, submit that problem promptly instead of exploring or proving more facts. Submission requires a fresh sorry_only result, unique name and statement, and must not be solved by rfl, simp, decide, aesop, exact?, or nlinarith. Every hypothesis must be used. Follow the per-item path instructions; any namespace is fine except AgentOS or Sketch*, and root-level declarations are allowed. Never use Sketch* or AgentOS paths. Repeat for each problem, then call finish with a summary. The shell is virtual; Lean is available only through lean_elab. Avoid recursive grep, rg, or find at project or Mathlib roots: they hit the 4096-entry traversal limit even with filename filters or head. Use ls to choose a relevant subdirectory, then search that subdirectory or individual files; for find, use -maxdepth to explore directories.`
+const generatorPrompt = `You create Lean 4 problems for the configured project. Explore its sources and dependencies using bash. Each should be provable within 100 agent turns. Formulate problems; do not prove the target or spend turns proving auxiliary theorems to prepare it. Use existing definitions and lemmas, or formulate a smaller faithful problem when needed. Write each complete file in the virtual filesystem, with module and public import declarations for existing modules, a target docstring citing its source, and exactly one target declaration, last in the file. End the declaration with := sorry: after := write only sorry and whitespace, with no by, tactics, comments, or end commands. Call lean_elab with path and decl, fix all errors and warnings, then call submit_problem with the same path and decl; after any edit, call lean_elab again before submitting. Once lean_elab returns sorry_only, submit that problem promptly instead of exploring or proving more facts. Submission requires a fresh sorry_only result, unique name and statement, and must not be solved by rfl, simp, decide, aesop, exact?, or nlinarith. Every hypothesis must be used. Follow the per-item path instructions; any namespace is fine except AgentOS or Sketch*, and root-level declarations are allowed. Never use Sketch* or AgentOS paths. Repeat for each problem, then call finish with a summary. The shell is virtual; Lean is available only through lean_elab. Broad recursive searches at project or dependency roots may hit the 4096-entry traversal limit. Use ls to choose a relevant subdirectory, find -type f with a name or path filter to locate files, and -maxdepth to explore directories.`
 
 const nodePrompt = `For this roadmap node, process problems in array order, with zero-based sketch_index: start at 0 and advance only after that sketch is accepted or skipped. After a brief targeted search for the first sketch's relevant definitions and imports, write a candidate and call lean_elab early; use its diagnostics to guide any further searches. Avoid extended exploration before the first elaboration. Submit exactly one independent one-hole problem for each sketch, or call skip_sketch with that index and a concrete reason if it cannot be formalized. For additional helper problems omit sketch_index entirely; helpers do not advance the sketch index. Helpers and earlier accepted problems are separate unproved files: never import or use them as established lemmas. Use only modules already in the world image. For each node create a difficulty ladder: the main theorem plus 2–4 nontrivial supporting lemmas that a plausible proof of the main theorem actually uses. Explain each dependency in the corresponding docstring. Assign each submission a difficulty (easy, medium, or hard) and a zero-based ladder_position, ordered from supporting lemmas to the main theorem; ladder_position is separate from sketch_index. Use the exact per-item path and namespace instructions below. Cite the exact node id and, when available, one complete roadmap_refs entry verbatim inside each target docstring. Only finish after every sketch has been submitted or skipped.`
 
@@ -91,8 +94,11 @@ var modulePattern = regexp.MustCompile(`(?m)^\s*public\s+import\s+([A-Za-z_][A-Z
 var scopeCommand = regexp.MustCompile(`(?m)^\s*(namespace|section|end)(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*(?:--[^\n]*)?$`)
 var singleLemmaSuggestion = regexp.MustCompile(`(?m)^[ \t]*(?:\[apply\][ \t]+)?exact[ \t]+([A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*)(?:[ \t]+[A-Za-z_][A-Za-z0-9_']*)*[ \t]*$`)
 var importToken = regexp.MustCompile(`\bimport\b`)
+var errGenerateAttemptTimeout = errors.New("generate attempt deadline exceeded")
 
-func readItems(file string) ([]roadmapItem, error) {
+const defaultGenerateLeanTimeout = 2 * time.Minute
+
+func (p projectSpec) readItems(file string, resuming bool) ([]roadmapItem, error) {
 	f, err := os.Open(file)
 	if err != nil {
 		return nil, err
@@ -110,6 +116,10 @@ func readItems(file string) ([]roadmapItem, error) {
 		if err = json.Unmarshal(sc.Bytes(), &v); err != nil {
 			return nil, err
 		}
+		if resuming && v.TargetModule == "" {
+			// Forge used lean_home as a module directory, including the .lean suffix.
+			v.forgeHome = strings.ReplaceAll(v.LeanHome, ".", "/")
+		}
 		var fields map[string]json.RawMessage
 		if err = json.Unmarshal(sc.Bytes(), &fields); err != nil {
 			return nil, err
@@ -119,7 +129,8 @@ func readItems(file string) ([]roadmapItem, error) {
 			if err = json.Unmarshal(sc.Bytes(), &n); err != nil {
 				return nil, err
 			}
-			if !validArea(allowedHome(roadmapItem{Node: &n})) || n.Problems == nil || n.Status == "" {
+			n.LeanHome = p.normalizeLeanHome(n.LeanHome)
+			if !p.validArea(p.allowedHome(roadmapItem{Node: &n})) || n.Problems == nil || n.Status == "" {
 				return nil, fmt.Errorf("invalid roadmap node %q", v.ID)
 			}
 			for _, ref := range n.RoadmapRefs {
@@ -138,6 +149,9 @@ func readItems(file string) ([]roadmapItem, error) {
 		}
 		if !itemIDPattern.MatchString(v.ID) || v.ID == ".." || ids[v.ID] {
 			return nil, fmt.Errorf("invalid or duplicate roadmap item %q", v.ID)
+		}
+		if resuming {
+			v.LeanHome = p.normalizeLeanHome(v.LeanHome)
 		}
 		ids[v.ID] = true
 		items = append(items, v)
@@ -164,11 +178,13 @@ func statementKey(region string) string {
 	return strings.Join(strings.Fields(rest[:at]), "")
 }
 func (g *generator) indexWorld(w *World) {
+	roots := g.run.opts.project.sourceRoots()
 	for p, text := range w.files {
 		if !strings.HasSuffix(p, ".lean") {
 			continue
 		}
-		for _, prefix := range []string{"/work/tauceti/", "/work/mathlib/"} {
+		for _, root := range roots {
+			prefix := strings.TrimSuffix(root, "/") + "/"
 			if strings.HasPrefix(p, prefix) {
 				mod := strings.TrimSuffix(strings.TrimPrefix(p, prefix), ".lean")
 				g.modules[strings.ReplaceAll(mod, "/", ".")] = true
@@ -293,6 +309,19 @@ func (g *generator) validate(text, decl string, item roadmapItem) (string, error
 	return key, nil
 }
 
+// Older generation tasks used a module directory as lean_home. Forge treated
+// dotted homes as directories even when their final component was lean.
+func (p projectSpec) normalizeLeanHome(home string) string {
+	if p.validArea(p.allowedHome(roadmapItem{LeanHome: home})) {
+		return home
+	}
+	directory := strings.ReplaceAll(home, ".", "/")
+	if p.validArea(directory) {
+		return path.Join(directory, "Problem.lean")
+	}
+	return home
+}
+
 // expectedAreaFile is the project-relative file identified by the roadmap.
 func expectedAreaFile(item roadmapItem) string {
 	leanHome, targetModule := item.LeanHome, item.TargetModule
@@ -306,27 +335,30 @@ func expectedAreaFile(item roadmapItem) string {
 }
 
 // allowedHome is the parent directory of the roadmap file, when available.
-func allowedHome(item roadmapItem) string {
+func (p projectSpec) allowedHome(item roadmapItem) string {
 	if file := expectedAreaFile(item); file != "" {
-		if file != path.Clean(file) || !strings.HasSuffix(file, ".lean") || strings.ContainsAny(file, "\\\x00") || bannedArea(file) {
+		if !validRelativeProjectPath(file) || !strings.HasSuffix(file, ".lean") || bannedArea(file) {
 			return ""
 		}
-		return path.Dir(strings.TrimSuffix(file, ".lean"))
+		return path.Dir(file)
 	}
-	// Legacy roadmap rows can identify an area by their roadmap file path.
-	for _, prefix := range []string{"TauCetiRoadmap/", "TauCeti/"} {
-		if strings.HasPrefix(item.File, prefix) {
-			dir := path.Dir(strings.TrimPrefix(item.File, prefix))
-			if dir != "." && dir != ".." && !strings.HasPrefix(dir, "../") {
-				return path.Join("TauCeti", dir)
-			}
+	// A legacy roadmap row can specify its area through a configured prefix.
+	if !validRelativeProjectPath(item.File) {
+		return ""
+	}
+	var prefix, base string
+	for source, home := range p.RoadmapHomes {
+		if len(source) > len(prefix) && strings.HasPrefix(item.File, source+"/") {
+			prefix, base = source, home
+		}
+	}
+	if prefix != "" {
+		dir := path.Dir(strings.TrimPrefix(item.File, prefix+"/"))
+		if dir != "." {
+			return path.Join(base, dir)
 		}
 	}
 	return ""
-}
-
-func validArea(home string) bool {
-	return home != "" && home == path.Clean(home) && (home == "TauCeti" || strings.HasPrefix(home, "TauCeti/")) && !strings.ContainsAny(home, "\\\x00") && !bannedArea(home)
 }
 
 func bannedArea(s string) bool {
@@ -345,17 +377,17 @@ type areaError struct {
 func (e *areaError) Error() string { return e.reason + ": " + e.detail }
 
 // areaInstructions reports the same normalized area that validateArea enforces.
-func areaInstructions(item roadmapItem) string {
-	home := allowedHome(item)
-	if !validArea(home) {
+func (project projectSpec) areaInstructions(item roadmapItem) string {
+	home := project.allowedHome(item)
+	if !project.validArea(home) {
 		return fmt.Sprintf("expected path and namespace unavailable for roadmap home %q", home)
 	}
-	dir := path.Join("/work/tauceti", home)
+	dir := path.Join(project.root(), home)
 	file := expectedAreaFile(item)
 	if file == "" {
 		return fmt.Sprintf("roadmap directory %q; example file %q; sibling files and files in subdirectories are allowed; any namespace or a root-level declaration is allowed except AgentOS and Sketch* namespaces; namespace commands must be nonempty and cannot use _root_", dir, path.Join(dir, "Problem.lean"))
 	}
-	return fmt.Sprintf("expected file path %q; sibling files in %q and files in its subdirectories are allowed; any namespace or a root-level declaration is allowed except AgentOS and Sketch* namespaces; namespace commands must be nonempty and cannot use _root_", path.Join("/work/tauceti", file), dir)
+	return fmt.Sprintf("expected file path %q; sibling files in %q and files in its subdirectories are allowed; any namespace or a root-level declaration is allowed except AgentOS and Sketch* namespaces; namespace commands must be nonempty and cannot use _root_", path.Join(project.root(), file), dir)
 }
 
 // observedNamespace is diagnostic only; validation retains its existing scope rules.
@@ -389,21 +421,21 @@ func observedNamespace(text string) string {
 	return fmt.Sprintf("effective %q; namespace commands %q", strings.Join(names, "."), seen)
 }
 
-func areaDiagnostic(item roadmapItem, file, decl, namespace string) string {
-	return fmt.Sprintf("%s; received path %q, namespace %s, declaration %q", areaInstructions(item), file, namespace, decl)
+func (project projectSpec) areaDiagnostic(item roadmapItem, file, decl, namespace string) string {
+	return fmt.Sprintf("%s; received path %q, namespace %s, declaration %q", project.areaInstructions(item), file, namespace, decl)
 }
 
-func roadmapReferenceInstructions(fs *FS, item roadmapItem) string {
+func (project projectSpec) roadmapReferenceInstructions(fs *FS, item roadmapItem) string {
 	if item.Node == nil || len(item.Node.RoadmapRefs) == 0 {
 		return ""
 	}
 	var lines []string
 	for _, ref := range item.Node.RoadmapRefs {
 		name, _, _ := strings.Cut(ref, ":")
-		p := resolve("/work/tauceti", name)
+		p := resolve(project.root(), name)
 		_, ok := fs.Read(p)
 		if !ok && !path.IsAbs(name) {
-			alternate := resolve("/work", name)
+			alternate := resolve(workDir, name)
 			if _, ok = fs.Read(alternate); ok {
 				p = alternate
 			}
@@ -417,15 +449,15 @@ func roadmapReferenceInstructions(fs *FS, item roadmapItem) string {
 	return "\nRoadmap reference availability: " + strings.Join(lines, "; ")
 }
 
-func validateArea(text, decl, file string, item roadmapItem) error {
-	home := allowedHome(item)
+func (project projectSpec) validateArea(text, decl, file string, item roadmapItem) error {
+	home := project.allowedHome(item)
 	fail := func(reason string) error {
-		return &areaError{reason: reason, detail: areaDiagnostic(item, file, decl, observedNamespace(text))}
+		return &areaError{reason: reason, detail: project.areaDiagnostic(item, file, decl, observedNamespace(text))}
 	}
 	if home == "" {
 		return fail("roadmap area unavailable; provide lean_home")
 	}
-	if !validArea(home) {
+	if !project.validArea(home) {
 		return fail("invalid roadmap lean_home")
 	}
 	if bannedArea(file) || bannedArea(decl) || bannedArea(item.ID) {
@@ -434,7 +466,7 @@ func validateArea(text, decl, file string, item roadmapItem) error {
 	if strings.HasPrefix(decl, "_root_") {
 		return fail("namespace outside roadmap area")
 	}
-	if file != path.Clean(file) || !strings.HasPrefix(file, path.Join("/work/tauceti", home)+"/") {
+	if file != path.Clean(file) || !strings.HasPrefix(file, strings.TrimSuffix(path.Join(project.root(), home), "/")+"/") {
 		return fail("path outside roadmap lean_home")
 	}
 	code, err := maskLean(text)
@@ -533,13 +565,14 @@ func (g *generator) reject(reason string) string {
 	return "rejected: " + reason
 }
 func (g *generator) submit(ctx context.Context, item roadmapItem, file, text, decl string, checked bool, sketchIndex *int, difficulty string, ladderPosition *int) string {
+	project := g.run.opts.project
 	if !checked {
 		return g.reject("no matching sorry_only elaboration")
 	}
 	if item.Node != nil && ((difficulty != "easy" && difficulty != "medium" && difficulty != "hard") || ladderPosition == nil || *ladderPosition < 0) {
 		return g.reject("node submissions require difficulty and nonnegative ladder_position")
 	}
-	if err := validateArea(text, decl, file, item); err != nil {
+	if err := project.validateArea(text, decl, file, item); err != nil {
 		var areaErr *areaError
 		if errors.As(err, &areaErr) {
 			return g.reject(areaErr.reason) + ": " + areaErr.detail
@@ -597,6 +630,9 @@ func (g *generator) submit(ctx context.Context, item roadmapItem, file, text, de
 	// from admitting the same declaration or statement.
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if ctx.Err() != nil {
+		return "tool error: " + ctx.Err().Error()
+	}
 	reject := func(reason string) string { g.rejections[reason]++; return "rejected: " + reason }
 	short := decl
 	if i := strings.LastIndex(short, "."); i >= 0 {
@@ -608,62 +644,124 @@ func (g *generator) submit(ctx context.Context, item roadmapItem, file, text, de
 	if item.Node == nil && g.perItem[item.ID] >= 8 {
 		return reject("item already has eight problems")
 	}
-	dir := filepath.Join(g.run.opts.out, "problems", item.ID)
-	if allowedHome(item) != "" {
-		dir = filepath.Join(dir, filepath.FromSlash(allowedHome(item)))
+	home := project.allowedHome(item)
+	dir := filepath.Join(g.run.opts.out, "problems", item.ID, filepath.FromSlash(home))
+	filename := decl + ".lean"
+	taskPath := path.Join(home, filename)
+	worldPath := path.Join(project.root(), taskPath)
+	if _, exists := g.run.world.files[worldPath]; exists {
+		return reject("task path already exists in image") + ": " + project.areaDiagnostic(item, file, decl, observedNamespace(text)) + fmt.Sprintf("; output path %q", worldPath)
 	}
 	if err = os.MkdirAll(dir, 0755); err != nil {
 		return reject("write problem: " + err.Error())
 	}
-	filename := decl + ".lean"
-	if allowedHome(item) != "" {
-		if _, exists := g.run.world.files["/work/tauceti/"+path.Join(allowedHome(item), filename)]; exists {
-			return reject("task path already exists in image") + ": " + areaDiagnostic(item, file, decl, observedNamespace(text)) + fmt.Sprintf("; output path %q", "/work/tauceti/"+path.Join(allowedHome(item), filename))
-		}
-	}
 	dest := filepath.Join(dir, filename)
-	if err = os.WriteFile(dest, []byte(text), 0644); err != nil {
+	if err = writeAtomic(dest, []byte(text)); err != nil {
 		return reject("write problem: " + err.Error())
 	}
-	row := map[string]any{"statement_hash": hash, "id": item.ID + "-" + decl, "project": "tauceti@3780371ca1bebf9f1c2bb3d753e4bb56c9526023", "path": path.Join(allowedHome(item), filename), "file": text, "decl": decl, "sources": []any{}, "notes": "Generated from " + item.ID, "roadmap_ref": item, "generator": "agentos-deepseek"}
+	row := map[string]any{"statement_hash": hash, "id": item.ID + "-" + decl, "item_id": item.ID, "project": project.ID, "path": taskPath, "file": text, "decl": decl, "sources": []any{}, "notes": "Generated from " + item.ID, "roadmap_ref": item, "generator": "agentos-" + g.run.opts.provider, "provider": g.run.opts.provider, "model": g.run.opts.model}
 	if item.Node != nil {
 		row["node_id"] = item.ID
 		row["sketch_index"] = sketchIndex
 		row["difficulty"] = difficulty
 		row["ladder_position"] = *ladderPosition
 		row["source"] = item.Node.RoadmapRefs
-		row["path"] = path.Join(allowedHome(item), filename)
 		row["roadmap_ref"] = item.Node.RoadmapRefs
 	}
 	raw, _ := json.Marshal(row)
-	if _, err = g.tasks.Write(append(raw, '\n')); err != nil {
-		_ = os.Remove(dest)
+	if _, err = g.tasks.Write(append(raw, '\n')); err == nil {
+		err = g.tasks.Sync()
+	}
+	if err != nil {
+		// A failed append can leave an incomplete row. Stop before anyone
+		// appends another record. Resume will repair the tail.
+		g.cancel(fmt.Errorf("write tasks-gen.jsonl: %w", err))
 		return reject("write task: " + err.Error())
 	}
-	g.names[decl] = true
-	g.names[short] = true
-	g.statements[key] = true
-	if g.hashes == nil {
-		g.hashes = map[string]bool{}
-	}
-	g.hashes[hash] = true
-	g.perItem[item.ID]++
+	g.rememberProblem(item.ID, decl, key, hash)
 	return "accepted"
 }
 
-func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel context.CancelCauseFunc) {
+func (o runOptions) generationRequest(messages []Message) map[string]any {
+	body := map[string]any{"model": o.model, "messages": messages, "tools": generatorTools, "tool_choice": "auto", "stream": true, "stream_options": map[string]any{"include_usage": true}, "max_tokens": o.maxTokens, "temperature": 1.0}
+	o.setReasoningEffort(body, o.effort)
+	return body
+}
+
+func (g *generator) lane(ctx context.Context, lane int, item roadmapItem) {
 	ctx = context.WithValue(ctx, laneContextKey{}, lane)
 	ctx = newRequestChain(ctx)
 	r := g.run
+	project := r.opts.project
 	defer r.closePlanChain(lane, item.ID, 1)
+	const attempt = 1
+	outcome := "turn_limit"
+	turns := 0
+	var totalCost float64
+	startItem := time.Now()
+	savedSketches := g.sketches[item.ID]
+	nextSketch := 0
+	for savedSketches[nextSketch] != "" {
+		nextSketch++
+	}
+	if err := r.log(map[string]any{"event": "attempt_start", "lane": lane, "task": item.ID, "attempt": attempt}); err != nil {
+		g.cancel(err)
+		return
+	}
+	if r.opts.attemptTimeout > 0 {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeoutCause(ctx, r.opts.attemptTimeout, errGenerateAttemptTimeout)
+		defer stop()
+	}
+	attemptCtx := ctx
+	ctx, watchdog := startLaneWatchdog(ctx, r.opts.stallTimeout)
+	defer func() {
+		if watchdog.stop() {
+			outcome = "stall"
+			r.log(map[string]any{"event": "watchdog", "lane": lane, "task": item.ID, "attempt": attempt, "timeout_ms": r.opts.stallTimeout.Milliseconds()})
+		} else if context.Cause(attemptCtx) == errGenerateAttemptTimeout && outcome != "finished" {
+			outcome = "attempt_timeout"
+		}
+		if item.Node != nil {
+			for i := nextSketch; i < len(item.Node.Problems); i++ {
+				if savedSketches[i] == "" {
+					r.log(map[string]any{"event": "unprocessed_sketch", "node_id": item.ID, "sketch_index": i, "reason": outcome})
+				}
+			}
+		}
+		g.mu.Lock()
+		g.outcomes[item.ID] = outcome
+		g.mu.Unlock()
+		event := "attempt_end"
+		if !generateItemComplete(outcome) {
+			event = "attempt_interrupted"
+		}
+		r.log(map[string]any{"event": event, "lane": lane, "task": item.ID, "attempt": attempt, "outcome": outcome, "turns": turns, "cost": totalCost, "wall_ms": time.Since(startItem).Milliseconds()})
+		if err := r.log(map[string]any{"event": "task_end", "lane": lane, "task": item.ID, "outcome": outcome, "turns": turns, "cost": totalCost, "wall_ms": time.Since(startItem).Milliseconds(), "attempts_used": 1}); err != nil {
+			g.cancel(err)
+		}
+	}()
+	transcript, err := openGenerateTranscript(r, item.ID)
+	if err != nil {
+		outcome = "error"
+		r.log(map[string]any{"event": "error", "task": item.ID, "error": "transcript: " + err.Error()})
+		return
+	}
+	transcriptOK := func(err error) bool {
+		if err == nil {
+			return true
+		}
+		outcome = "error"
+		r.log(map[string]any{"event": "error", "task": item.ID, "error": "transcript: " + err.Error()})
+		return false
+	}
+	defer func() { transcriptOK(transcript.close()) }()
 	fs := NewFS(r.world)
-	if allowedHome(item) != "" {
+	if home := project.allowedHome(item); project.validArea(home) {
 		// Generated items have no skeleton file to create this directory.
-		if err := fs.Mkdir(path.Join("/work/tauceti", allowedHome(item))); err != nil {
+		if err := fs.Mkdir(path.Join(project.root(), home)); err != nil {
 			r.log(map[string]any{"event": "error", "lane": lane, "task": item.ID, "error": err.Error()})
-			g.mu.Lock()
-			g.outcomes[item.ID] = "error"
-			g.mu.Unlock()
+			outcome = "error"
 			return
 		}
 	}
@@ -672,30 +770,23 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 	if item.Node != nil {
 		data, _ := json.Marshal(item.Node)
 		prompt = nodePrompt + "\nRoadmap node: " + string(data)
+		if nextSketch > 0 {
+			prompt += fmt.Sprintf("\nSketches through index %d are already submitted or skipped. Continue at index %d, or finish if no sketches remain.", nextSketch-1, nextSketch)
+		}
 	} else {
 		data, _ := json.Marshal(item)
 		prompt = "For this item create 4–8 small one-hole problems: basic API lemmas, proof helpers, and the result or a smallest faithful special case. Cite the item id and file:line in each docstring. Roadmap item: " + string(data)
 	}
-	prompt += "\n" + areaInstructions(item) + ". Use a distinct filename for each problem. The shell starts in /work/tauceti, so absolute paths are safest; relative paths resolve against the current shell directory. The base directory is created for you; use mkdir -p before writing in a new subdirectory. Use the same file path for lean_elab and submit_problem." + roadmapReferenceInstructions(fs, item)
-	messages := []Message{{Role: "system", Content: generatorPrompt}, {Role: "user", Content: prompt}}
+	prompt += "\n" + project.areaInstructions(item) + fmt.Sprintf(". The shell starts in %q. Use paths relative to the current shell directory or absolute paths. Use a distinct filename for each problem. The base directory is created for you. Use mkdir -p before writing in a new subdirectory, and use the same file path for lean_elab and submit_problem.", sh.cwd) + project.roadmapReferenceInstructions(fs, item)
+	messages := []Message{{Role: "system", Content: generatorPrompt + fmt.Sprintf("\nProject root: %q. Dependency roots: %q.", project.root(), project.DependencyRoots)}, {Role: "user", Content: prompt}}
 	var promptEstimate promptTracker
-	nextSketch := 0
 	var streak rejectionStreak
-	checked := map[string]bool{}
-	outcome := "turn_limit"
-	turns := 0
-	startItem := time.Now()
-	defer func() {
-		if item.Node != nil {
-			for i := nextSketch; i < len(item.Node.Problems); i++ {
-				r.log(map[string]any{"event": "unprocessed_sketch", "node_id": item.ID, "sketch_index": i, "reason": outcome})
-			}
+	for _, message := range messages {
+		if !transcriptOK(transcript.write(map[string]any{"type": "message", "turn": 0, "message": message})) {
+			return
 		}
-		g.mu.Lock()
-		g.outcomes[item.ID] = outcome
-		g.mu.Unlock()
-		r.log(map[string]any{"event": "task_end", "lane": lane, "task": item.ID, "outcome": outcome, "turns": turns, "wall_ms": time.Since(startItem).Milliseconds()})
-	}()
+	}
+	checked := map[string]bool{}
 	for turn := 1; turn <= r.opts.maxTurns; turn++ {
 		turns = turn
 		if ctx.Err() != nil {
@@ -707,20 +798,25 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 			outcome = "peak_gate"
 			return
 		}
-		body := map[string]any{"model": r.opts.model, "messages": messages, "tools": generatorTools, "tool_choice": "auto", "stream": true, "stream_options": map[string]any{"include_usage": true}, "max_tokens": r.opts.maxTokens, "temperature": 1.0}
-		if r.opts.effort != "" {
-			body["reasoning_effort"] = r.opts.effort
-			if !isDeepSeek(r.opts.baseURL) {
-				body["chat_template_kwargs"] = map[string]any{"reasoning_effort": r.opts.effort}
-			}
-		}
+		body := r.opts.generationRequest(messages)
 		estimateBody := any(body)
 		if r.client.plan != nil || r.opts.provider == "sail" && r.opts.sailTier == "flex" {
 			estimateBody = planEstimateBody(body)
 		}
 		raw, _ := json.Marshal(estimateBody)
 		estimate := r.opts.prices().cost(Usage{PromptCacheMiss: int64(len(raw)), Completion: int64(r.opts.maxTokens)}, peak)
-		if !r.reserveGenerate(ctx, estimate) {
+		releaseWatchdog := pauseLaneWatchdog(ctx)
+		select {
+		case r.admission <- struct{}{}:
+		case <-ctx.Done():
+			releaseWatchdog()
+			outcome = "canceled"
+			return
+		}
+		reserved := r.reserveGenerate(ctx, estimate)
+		releaseWatchdog()
+		if !reserved {
+			<-r.admission
 			if ctx.Err() != nil {
 				outcome = "canceled"
 				return
@@ -735,8 +831,10 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 			cost = estimate
 		}
 		r.settle(estimate, comp.Usage, cost)
+		<-r.admission
+		totalCost += cost
 		g.checkYield(false, "yield_guard")
-		entry := map[string]any{"event": "request", "provider": r.opts.provider, "lane": lane, "task": item.ID, "turn": turn, "usage": comp.Usage, "cost": cost, "latency_ms": comp.TotalMS, "finish_reason": comp.Finish, "retry_count": comp.RetryCount, "retry_reasons": comp.RetryReasons}
+		entry := map[string]any{"event": "request", "provider": r.opts.provider, "lane": lane, "task": item.ID, "attempt": attempt, "turn": turn, "connection_ids": comp.ConnectionIDs, "usage": comp.Usage, "cost": cost, "latency_ms": comp.TotalMS, "finish_reason": comp.Finish, "retry_count": comp.RetryCount, "retry_reasons": comp.RetryReasons}
 		admission.addTo(entry)
 		if r.opts.provider == "sail" {
 			entry["tier"] = r.opts.sailTier
@@ -745,15 +843,24 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 		if r.client.plan != nil {
 			r.addPlanJournal(entry, comp, lane, item.ID, turn)
 		}
+		record := map[string]any{"type": "completion", "turn": turn, "message": comp.Message, "usage": comp.Usage, "cost": cost, "finish_reason": comp.Finish}
 		if err != nil {
-			entry["error"] = err.Error()
+			entry["error"] = modelJournalError(comp.HTTPStatus, err)
+			record["error"] = err.Error()
 		}
-		r.log(entry)
+		if logErr := r.log(entry); logErr != nil {
+			g.cancel(logErr)
+			outcome = "canceled"
+			return
+		}
+		if !transcriptOK(transcript.write(record)) {
+			return
+		}
 		if err != nil {
 			var he *planHTTPError
 			if errors.As(err, &he) && (he.status == 403 || he.status == 503) {
 				outcome = "error"
-				cancel(err)
+				g.cancel(err)
 				return
 			}
 			if errors.Is(err, errPlanLimit) {
@@ -763,7 +870,7 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 			}
 			if errors.Is(err, errModelRetryExhausted) {
 				outcome = "model_unavailable"
-				cancel(err)
+				g.cancel(err)
 				return
 			}
 			if ctx.Err() != nil {
@@ -774,7 +881,11 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 			return
 		}
 		if comp.Finish == "length" {
-			messages = append(messages, Message{Role: "user", Content: "Your response was truncated and discarded. Continue with a smaller step."})
+			message := Message{Role: "user", Content: "Your response was truncated and discarded. Continue with a smaller step."}
+			messages = append(messages, message)
+			if !transcriptOK(transcript.write(map[string]any{"type": "message", "turn": turn, "message": message})) {
+				return
+			}
 			continue
 		}
 		messages = append(messages, comp.Message)
@@ -783,6 +894,10 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 			return
 		}
 		for _, call := range comp.Message.ToolCalls {
+			if ctx.Err() != nil {
+				outcome = "canceled"
+				return
+			}
 			start := time.Now()
 			var args struct {
 				Command        string `json:"command"`
@@ -799,20 +914,22 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 			result := ""
 			done := false
 			busyFailure := false
+			var bashEntry map[string]any
 			if json.Unmarshal([]byte(call.Function.Arguments), &args) != nil {
 				result = "invalid tool arguments"
 			} else {
 				switch call.Function.Name {
 				case "bash":
-					result, err = sh.Run(ctx, args.Command)
-					if err != nil {
+					result, err = sh.runForTool(ctx, args.Command)
+					bashEntry = map[string]any{"command": args.Command, "commands": shellCommandWords(args.Command), "exit_status": shellExitStatus(err)}
+					if err != nil && !strings.HasSuffix(result, err.Error()+"\n") {
 						result += "\n" + err.Error()
 					}
 				case "edit_file":
 					p := resolve(sh.cwd, args.Path)
 					value, ok := fs.Read(p)
 					if !ok {
-						result = "file not found: " + areaDiagnostic(item, p, args.Decl, "unavailable (file not found)") + fmt.Sprintf("; supplied path %q; paths resolve relative to shell directory %q", args.Path, sh.cwd)
+						result = "file not found: " + project.areaDiagnostic(item, p, args.Decl, "unavailable (file not found)") + fmt.Sprintf("; supplied path %q; paths resolve relative to shell directory %q", args.Path, sh.cwd)
 					} else if args.Old == "" || strings.Count(value, args.Old) != 1 {
 						result = "old_string must occur exactly once and be nonempty"
 					} else if err = fs.Write(p, strings.Replace(value, args.Old, args.New, 1)); err != nil {
@@ -824,7 +941,7 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 					p := resolve(sh.cwd, args.Path)
 					value, ok := fs.Read(p)
 					if !ok {
-						result = "file not found: " + areaDiagnostic(item, p, args.Decl, "unavailable (file not found)") + fmt.Sprintf("; supplied path %q; paths resolve relative to shell directory %q", args.Path, sh.cwd)
+						result = "file not found: " + project.areaDiagnostic(item, p, args.Decl, "unavailable (file not found)") + fmt.Sprintf("; supplied path %q; paths resolve relative to shell directory %q", args.Path, sh.cwd)
 						break
 					}
 					checkKey := digest(value + "\x00" + args.Decl)
@@ -844,7 +961,7 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 					p := resolve(sh.cwd, args.Path)
 					value, ok := fs.Read(p)
 					if !ok {
-						result = g.reject("file not found") + ": " + areaDiagnostic(item, p, args.Decl, "unavailable (file not found)") + fmt.Sprintf("; supplied path %q; paths resolve relative to shell directory %q", args.Path, sh.cwd)
+						result = g.reject("file not found") + ": " + project.areaDiagnostic(item, p, args.Decl, "unavailable (file not found)") + fmt.Sprintf("; supplied path %q; paths resolve relative to shell directory %q", args.Path, sh.cwd)
 						break
 					}
 					if item.Node == nil && args.SketchIndex != nil {
@@ -863,14 +980,24 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 					result = g.submit(submitCtx, item, p, value, args.Decl, checked[digest(value+"\x00"+args.Decl)], args.SketchIndex, args.Difficulty, args.LadderPosition)
 					if result == "accepted" && args.SketchIndex != nil {
 						nextSketch++
+						for savedSketches[nextSketch] != "" {
+							nextSketch++
+						}
 					}
 				case "skip_sketch":
 					if item.Node == nil || args.SketchIndex == nil || *args.SketchIndex != nextSketch || nextSketch >= len(item.Node.Problems) || strings.TrimSpace(args.Reason) == "" {
 						result = "requires the next sketch index and a nonempty reason"
 						break
 					}
-					r.log(map[string]any{"event": "skipped_sketch", "node_id": item.ID, "sketch_index": nextSketch, "reason": args.Reason})
+					if err := r.log(map[string]any{"event": "skipped_sketch", "node_id": item.ID, "sketch_index": nextSketch, "reason": args.Reason}); err != nil {
+						g.cancel(err)
+						outcome = "canceled"
+						return
+					}
 					nextSketch++
+					for savedSketches[nextSketch] != "" {
+						nextSketch++
+					}
 					result = "skipped"
 				case "give_up":
 					result, outcome, done = "stopped: "+args.Reason, "gave_up", true
@@ -891,7 +1018,7 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 					result = "unknown tool"
 				}
 			}
-			entry := map[string]any{"event": "tool", "lane": lane, "task": item.ID, "turn": turn, "tool": call.Function.Name, "args_bytes": len(call.Function.Arguments), "duration_ms": time.Since(start).Milliseconds(), "result": result}
+			entry := map[string]any{"event": "tool", "lane": lane, "task": item.ID, "attempt": attempt, "turn": turn, "result_bytes": len(result), "tool": call.Function.Name, "args_bytes": len(call.Function.Arguments), "duration_ms": time.Since(start).Milliseconds(), "result": result}
 			if call.Function.Name == "submit_problem" {
 				accepted := result == "accepted"
 				class := ""
@@ -911,7 +1038,7 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 					n = streak.record(class)
 				}
 				if n > 0 && r.opts.rejectionWarn > 0 && n == r.opts.rejectionWarn {
-					result += fmt.Sprintf("\n%d identical %s rejections in a row: %s; correct the error and resubmit or call give_up.", n, class, areaInstructions(item))
+					result += fmt.Sprintf("\n%d identical %s rejections in a row: %s; correct the error and resubmit or call give_up.", n, class, project.areaInstructions(item))
 				}
 				if n > 0 && r.opts.rejectionStop > 0 && n >= r.opts.rejectionStop {
 					outcome, done = "stuck_rejection", true
@@ -927,8 +1054,21 @@ func (g *generator) lane(ctx context.Context, lane int, item roadmapItem, cancel
 					g.checkYield(false, "yield_guard")
 				}
 			}
-			r.log(entry)
-			messages = append(messages, Message{Role: "tool", ToolCallID: call.ID, Content: result})
+			message := Message{Role: "tool", ToolCallID: call.ID, Content: result}
+			record := map[string]any{"type": "message", "turn": turn, "message": message}
+			for k, v := range bashEntry {
+				entry[k], record[k] = v, v
+			}
+			if err := r.log(entry); err != nil {
+				g.cancel(err)
+				outcome = "canceled"
+				return
+			}
+			if !transcriptOK(transcript.write(record)) {
+				return
+			}
+			laneProgress(ctx)
+			messages = append(messages, message)
 			if done {
 				return
 			}
@@ -988,33 +1128,26 @@ func (g *generator) status(total int) {
 	}
 }
 
-func generatePreflight(ctx context.Context, world *World, items []roadmapItem) error {
-	fs := NewFS(world)
-	var source string
-	mathlibSource := false
-	for name := range world.files {
-		if strings.HasPrefix(name, "/work/tauceti/") && strings.HasSuffix(name, ".lean") && (source == "" || name < source) {
-			source = name
+func (project projectSpec) generatePreflight(ctx context.Context, world *World, items []roadmapItem) error {
+	for _, root := range project.sourceRoots() {
+		prefix := strings.TrimSuffix(root, "/") + "/"
+		found := false
+		for name := range world.files {
+			if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".lean") {
+				found = true
+				break
+			}
 		}
-		if strings.HasPrefix(name, "/work/mathlib/") && strings.HasSuffix(name, ".lean") {
-			mathlibSource = true
+		if !found {
+			return fmt.Errorf("world image has no Lean source under %s", root)
 		}
 	}
-	if source == "" {
-		return fmt.Errorf("world image has no Tau Ceti Lean source under /work/tauceti")
-	}
-	if !mathlibSource {
-		return fmt.Errorf("world image has no Mathlib Lean source under /work/mathlib")
-	}
-	if _, ok := fs.Read(source); !ok {
-		return fmt.Errorf("cannot read world image file %s", source)
-	}
-	if _, err := NewShell(fs).Run(ctx, "ls /"); err != nil {
+	if _, err := NewShell(NewFS(world)).runForTool(ctx, "ls /"); err != nil {
 		return fmt.Errorf("world shell pre-flight ls /: %w", err)
 	}
 	for _, item := range items {
 		if item.Node != nil {
-			if err := NewFS(world).Mkdir(path.Join("/work/tauceti", allowedHome(item))); err != nil {
+			if err := NewFS(world).Mkdir(path.Join(project.root(), project.allowedHome(item))); err != nil {
 				return fmt.Errorf("world directory for node %s: %w", item.ID, err)
 			}
 		}
@@ -1023,9 +1156,7 @@ func generatePreflight(ctx context.Context, world *World, items []roadmapItem) e
 }
 
 func generateCommand(ctx context.Context, o runOptions) error {
-	if o.provider == "" {
-		o.provider = "deepseek"
-	}
+	o.command = "generate"
 	if o.provider == "openai-plan" && o.effort == "" {
 		o.effort = "low"
 	}
@@ -1036,7 +1167,35 @@ func generateCommand(ctx context.Context, o runOptions) error {
 		return err
 	}
 	if o.leanTimeout == 0 {
-		o.leanTimeout = defaultLeanTimeout
+		o.leanTimeout = defaultGenerateLeanTimeout
+	}
+	if o.resume != "" {
+		if o.out != "" {
+			out, err := filepath.EvalSymlinks(o.out)
+			if err != nil {
+				return err
+			}
+			resume, err := filepath.EvalSymlinks(o.resume)
+			if err != nil {
+				return err
+			}
+			if out, err = filepath.Abs(out); err != nil {
+				return err
+			}
+			if resume, err = filepath.Abs(resume); err != nil {
+				return err
+			}
+			if out != resume {
+				return fmt.Errorf("--out and --resume must refer to the same directory")
+			}
+		}
+		o.out = o.resume
+	}
+	if o.maxInflight == 0 {
+		o.maxInflight = o.lanes
+	}
+	if o.stallTimeout == 0 {
+		o.stallTimeout = 10 * time.Minute
 	}
 	if o.modelRetryMax == 0 {
 		o.modelRetryMax = 20 * time.Minute
@@ -1044,16 +1203,29 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	if o.leanTimeout < 0 {
 		return fmt.Errorf("Lean timeout must be positive")
 	}
-	if o.modelRetryMax < 0 {
-		return fmt.Errorf("model retry max must be positive")
+	if o.modelRetryMax < 0 || o.stallTimeout < 0 || o.attemptTimeout < 0 {
+		return fmt.Errorf("invalid generate timeout")
 	}
-	if o.tasks == "" || o.image == "" || o.out == "" || o.lanes < 1 || o.maxTurns < 1 || o.maxTokens < 1 || o.budget <= 0 {
-		return fmt.Errorf("generate requires items, image, out, positive lanes, turns, tokens and budget")
+	if o.tasks == "" || o.image == "" || o.out == "" || o.lanes < 1 || o.maxInflight < 1 || o.maxTurns < 1 || o.maxTokens < 1 || o.budget <= 0 {
+		return fmt.Errorf("generate requires items, image, out, positive lanes, inflight limit, turns, tokens and budget")
 	}
 	if !validReasoningEffort(o.provider, o.effort) {
 		return fmt.Errorf("invalid reasoning effort")
 	}
-	items, err := readItems(o.tasks)
+	for _, input := range []*string{&o.tasks, &o.image, &o.dedupeFile, &o.keyFile, &o.nodeSecretFile, &o.drainFile} {
+		if *input != "" {
+			absolute, err := filepath.Abs(*input)
+			if err != nil {
+				return err
+			}
+			*input = absolute
+		}
+	}
+	project := o.project
+	if project.ID == "" || len(project.AllowedHomes) == 0 {
+		return fmt.Errorf("generate requires project.id and project.allowed_homes in the run spec")
+	}
+	items, err := project.readItems(o.tasks, o.resume != "")
 	if err != nil {
 		return err
 	}
@@ -1061,12 +1233,22 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	if err := loadDedupeFile(o.dedupeFile, hashes); err != nil {
 		return fmt.Errorf("load dedupe file: %w", err)
 	}
-	world, err := LoadWorld(o.image)
+	world, err := (worldSpec{Image: o.image, CWD: o.worldCWD}).load()
 	if err != nil {
 		return fmt.Errorf("load world image %q: %w", o.image, err)
 	}
-	if err := generatePreflight(ctx, world, items); err != nil {
+	if err := project.generatePreflight(ctx, world, items); err != nil {
 		return fmt.Errorf("generate pre-flight: %w", err)
+	}
+	if o.provider == "" {
+		endpoint, err := url.Parse(o.baseURL)
+		if err != nil || endpoint.Hostname() == "" {
+			return fmt.Errorf("invalid model endpoint")
+		}
+		o.provider = strings.ToLower(endpoint.Hostname())
+		if isDeepSeek(o.baseURL) {
+			o.provider = "deepseek"
+		}
 	}
 	var key []byte
 	if o.keyFile != "" {
@@ -1095,12 +1277,48 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	if err = os.MkdirAll(o.out, 0755); err != nil {
 		return err
 	}
-	tasks, err := os.OpenFile(filepath.Join(o.out, "tasks-gen.jsonl"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	lock, err := os.OpenFile(filepath.Join(o.out, ".generate.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return fmt.Errorf("create tasks-gen.jsonl: %w", err)
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("lock generate output %q: %w", o.out, err)
+	}
+	journalName := filepath.Join(o.out, "journal.jsonl")
+	taskName := filepath.Join(o.out, "tasks-gen.jsonl")
+	signature, err := generateSignature(o)
+	if err != nil {
+		return err
+	}
+	var previous *resumeState
+	if o.resume != "" {
+		previous, err = readResumeJournal(o, signature, "")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if previous == nil {
+		for _, name := range []string{taskName, journalName} {
+			info, err := os.Stat(name)
+			if err == nil && (o.resume == "" || info.Size() != 0) {
+				return fmt.Errorf("generate output already contains %s", filepath.Base(name))
+			}
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	taskFlags := os.O_APPEND | os.O_RDWR
+	if previous == nil {
+		taskFlags |= os.O_CREATE
+	}
+	tasks, err := os.OpenFile(taskName, taskFlags, 0600)
+	if err != nil {
+		return fmt.Errorf("open tasks-gen.jsonl: %w", err)
 	}
 	defer tasks.Close()
-	journal, err := os.OpenFile(filepath.Join(o.out, "journal.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	journal, err := os.OpenFile(journalName, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -1120,7 +1338,7 @@ func generateCommand(ctx context.Context, o runOptions) error {
 		}
 		defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 	}
-	r := &runState{opts: o, runID: newRunID(), secret: keyText, nodeSecret: secret, world: world, client: newModelClient(o.baseURL, keyText, o.lanes), journal: journal, checks: map[string]*checkWait{}}
+	r := &runState{opts: o, runID: newRunID(), secret: keyText, nodeSecret: secret, world: world, client: newModelClient(o.baseURL, keyText, o.maxInflight), admission: make(chan struct{}, o.maxInflight), drained: make(chan struct{}), journal: journal, checks: map[string]*checkWait{}}
 	if o.metricsAddr != "" {
 		metrics := initMetrics()
 		closeMetrics, err := startMetrics(o.metricsAddr, metrics)
@@ -1157,21 +1375,107 @@ func generateCommand(ctx context.Context, o runOptions) error {
 	if r.metrics != nil {
 		instrumentConnections(r.client.client, r.metrics)
 	}
-	g := &generator{run: r, tasks: tasks, hashes: hashes, names: map[string]bool{}, statements: map[string]bool{}, modules: map[string]bool{}, perItem: map[string]int{}, rejections: map[string]int{}, outcomes: map[string]string{}}
+	g := &generator{run: r, tasks: tasks, hashes: hashes, names: map[string]bool{}, statements: map[string]bool{}, modules: map[string]bool{}, perItem: map[string]int{}, rejections: map[string]int{}, outcomes: map[string]string{}, sketches: map[string]map[int]string{}, cancel: cancel}
 	for _, item := range items {
 		g.perItem[item.ID] = 0
 	}
 	g.indexWorld(world)
 	g.yield = newYieldMonitor(o)
-	startEvent := map[string]any{"event": "run_start", "mode": "generate", "flags": map[string]any{"provider": o.provider, "plan_transport": o.planTransport, "sail_tier": o.sailTier, "price": o.price, "long_start": o.longStart, "effort": o.effort, "first_token_timeout": o.firstTokenTimeout.String(), "first_token_timeout_followup": o.followupTokenTimeout.String(), "stream_idle_timeout": o.streamIdleTimeout.String()}, "commit": binaryCommit, "lean_timeout": o.leanTimeout.String(), "task_count": len(items), "lanes": o.lanes, "budget_usd": o.budget, "rejection_warn": o.rejectionWarn, "rejection_stop": o.rejectionStop, "yield_guard": o.yieldGuard, "yield_warmup_submits": o.yieldWarmupSubmits, "yield_warmup_usd": o.yieldWarmupUSD, "yield_window": o.yieldWindow, "max_usd_per_problem": o.maxUSDPerProblem, "min_accept_rate": o.minAcceptRate, "canary": o.canary}
+	header := map[string]any{"event": "run_start", "mode": "generate", "flags": generateFlags(o), "resume_signature": signature, "commit": binaryCommit, "lean_timeout": o.leanTimeout.String(), "task_count": len(items), "lanes": o.lanes, "budget_usd": o.budget, "rejection_warn": o.rejectionWarn, "rejection_stop": o.rejectionStop, "yield_guard": o.yieldGuard, "yield_warmup_submits": o.yieldWarmupSubmits, "yield_warmup_usd": o.yieldWarmupUSD, "yield_window": o.yieldWindow, "max_usd_per_problem": o.maxUSDPerProblem, "min_accept_rate": o.minAcceptRate, "canary": o.canary}
 	if o.admitPulse > 0 {
-		startEvent["admit_pulse"], startEvent["admit_pulse_tokens"] = o.admitPulse.String(), o.admitPulseTokens
+		header["admit_pulse"], header["admit_pulse_tokens"] = o.admitPulse.String(), o.admitPulseTokens
+	}
+	if previous != nil {
+		r.runID, r.spent, r.usage = previous.runID, previous.spent, previous.usage
+		g.outcomes, g.sketches = previous.generateOutcomes, previous.skippedSketches
+		if err := g.restoreProblems(items); err != nil {
+			return fmt.Errorf("restore tasks-gen.jsonl: %w", err)
+		}
+		journaled := make(map[string]int)
+		for _, submission := range previous.generateSubmissions {
+			g.yield.record(submission.accepted, submission.class, submission.spent)
+			if submission.accepted {
+				journaled[submission.item]++
+			}
+		}
+		// The accepted task row is synced before its submit event. Older
+		// journals identify acceptances by item, so fill each item's deficit.
+		for _, item := range items {
+			for range g.perItem[item.ID] - journaled[item.ID] {
+				g.yield.record(true, "", previous.spent)
+			}
+		}
+		header["event"] = "run_resume"
+		for _, v := range previous.httpInterrupted {
+			v["event"], v["phase"], v["outcome"] = "http_attempt", "end", "unknown_crash"
+			v["end"], v["status"], v["bytes_sent"], v["bytes_received"] = nil, nil, nil, nil
+			if err := r.log(v); err != nil {
+				return err
+			}
+		}
+		for _, j := range previous.interrupted {
+			if err := r.log(map[string]any{"event": "attempt_interrupted", "task": j.task.ID, "attempt": j.attempt}); err != nil {
+				return err
+			}
+		}
 	}
 	if o.admitTarget > 0 {
-		startEvent["admit_target"], startEvent["admit_low"] = o.admitTarget, o.admitLow
-		startEvent["priority_lanes"], startEvent["priority_tok_s"], startEvent["engine_priority"] = o.priorityLanes, o.priorityTokS, o.enginePriority
+		header["admit_target"], header["admit_low"] = o.admitTarget, o.admitLow
+		header["priority_lanes"], header["priority_tok_s"], header["engine_priority"] = o.priorityLanes, o.priorityTokS, o.enginePriority
 	}
-	r.log(startEvent)
+	if err := r.log(header); err != nil {
+		return err
+	}
+	var pending []roadmapItem
+	canaryPending := 0
+	for index, item := range items {
+		if g.outcomes[item.ID] != "" {
+			continue
+		}
+		if item.Node != nil {
+			switch item.Node.Status {
+			case "done", "claimed_other", "embargoed":
+				if err := r.log(map[string]any{"event": "skipped_node", "node_id": item.ID, "reason": item.Node.Status}); err != nil {
+					return err
+				}
+				g.outcomes[item.ID] = "skipped_" + item.Node.Status
+				continue
+			}
+		}
+		if index < o.canary {
+			canaryPending++
+		}
+		pending = append(pending, item)
+	}
+	checkDrain := func() bool {
+		if o.drainFile != "" {
+			if _, err := os.Stat(o.drainFile); err == nil {
+				r.drain()
+			}
+		}
+		return r.isDrained()
+	}
+	checkDrain()
+	drainDone := make(chan struct{})
+	stopDrainWatch := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopDrainWatch:
+				return
+			case <-r.drained:
+				return
+			case <-o.drainSignal:
+				r.drain()
+				return
+			case <-ticker.C:
+				checkDrain()
+			}
+		}
+	}()
 	done := make(chan struct{})
 	statusDone := make(chan struct{})
 	go func() {
@@ -1187,16 +1491,15 @@ func generateCommand(ctx context.Context, o runOptions) error {
 			}
 		}
 	}()
-	shouldSkip := func(item roadmapItem) bool {
-		return item.Node != nil && (item.Node.Status == "done" || item.Node.Status == "claimed_other" || item.Node.Status == "embargoed")
-	}
 	markPending := func(item roadmapItem, reason string) {
 		g.mu.Lock()
 		g.outcomes[item.ID] = reason
 		g.mu.Unlock()
 		if item.Node != nil {
 			for i := range item.Node.Problems {
-				r.log(map[string]any{"event": "unprocessed_sketch", "node_id": item.ID, "sketch_index": i, "reason": reason})
+				if g.sketches[item.ID][i] == "" {
+					r.log(map[string]any{"event": "unprocessed_sketch", "node_id": item.ID, "sketch_index": i, "reason": reason})
+				}
 			}
 		}
 	}
@@ -1210,6 +1513,9 @@ func generateCommand(ctx context.Context, o runOptions) error {
 			go func(lane int) {
 				defer wg.Done()
 				for item := range jobs {
+					if checkDrain() {
+						return
+					}
 					if r.client.plan != nil {
 						if err := r.client.plan.recovery.wait(ctx); err != nil {
 							markPending(item, "error")
@@ -1228,17 +1534,14 @@ func generateCommand(ctx context.Context, o runOptions) error {
 						markPending(item, "yield_guard")
 						continue
 					}
-					g.lane(ctx, lane, item, cancel)
+					g.lane(ctx, lane, item)
 				}
 			}(i)
 		}
+	dispatch:
 		for _, item := range batch {
-			if shouldSkip(item) {
-				g.mu.Lock()
-				g.outcomes[item.ID] = "skipped_" + item.Node.Status
-				g.mu.Unlock()
-				r.log(map[string]any{"event": "skipped_node", "node_id": item.ID, "reason": item.Node.Status})
-				continue
+			if checkDrain() {
+				break
 			}
 			if ctx.Err() != nil {
 				markPending(item, "canceled")
@@ -1250,6 +1553,8 @@ func generateCommand(ctx context.Context, o runOptions) error {
 			}
 			select {
 			case jobs <- item:
+			case <-r.drained:
+				break dispatch
 			case <-ctx.Done():
 				markPending(item, "canceled")
 			case <-g.yield.stop:
@@ -1259,21 +1564,42 @@ func generateCommand(ctx context.Context, o runOptions) error {
 		close(jobs)
 		wg.Wait()
 	}
-	cut := len(items)
-	if o.canary > 0 && o.canary < cut {
-		cut = o.canary
+	if o.canary > 0 {
+		runPhase(pending[:canaryPending])
+		if ctx.Err() == nil && !r.isDrained() && (previous == nil || !previous.generateCanaryPassed) {
+			g.checkYield(true, "canary")
+		}
 	}
-	runPhase(items[:cut])
-	if o.canary > 0 && ctx.Err() == nil {
-		g.checkYield(true, "canary")
-	}
-	if cut < len(items) {
-		runPhase(items[cut:])
-	}
+	runPhase(pending[canaryPending:])
+	close(stopDrainWatch)
+	<-drainDone
 	close(done)
 	<-statusDone
+	stopReason, pendingOutcome := "all_items_done", "canceled"
+	if ctx.Err() != nil {
+		stopReason = "canceled"
+		if errors.Is(context.Cause(ctx), errModelRetryExhausted) {
+			stopReason = "model_unavailable"
+		}
+	} else if r.isDrained() {
+		stopReason, pendingOutcome = "drain", "drained"
+	} else if !g.yield.admitted() {
+		stopReason = "yield_guard"
+	}
+	for _, item := range pending {
+		if g.outcomes[item.ID] == "" {
+			g.outcomes[item.ID] = pendingOutcome
+			if item.Node != nil {
+				for index := range item.Node.Problems {
+					if g.sketches[item.ID][index] == "" {
+						r.log(map[string]any{"event": "unprocessed_sketch", "node_id": item.ID, "sketch_index": index, "reason": pendingOutcome})
+					}
+				}
+			}
+		}
+	}
 	g.status(len(items))
-	end := map[string]any{"event": "run_end", "spent": r.spent}
+	end := map[string]any{"event": "run_end", "spent": r.spent, "stop_reason": stopReason}
 	r.addNodeBusyCounters(end)
 	if r.client.plan != nil {
 		r.client.plan.recovery.addCounters(end)
@@ -1282,7 +1608,9 @@ func generateCommand(ctx context.Context, o runOptions) error {
 		end["stop_reason"] = "plan_limit"
 		end["api_equivalent_usd"] = r.spent
 	}
-	r.log(end)
+	if err := r.log(end); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return context.Cause(ctx)
 	}
@@ -1310,11 +1638,15 @@ func parseGenerate(args []string) error {
 	noSandbox := f.Bool("no-sandbox", false, "explicitly run without process isolation")
 	f.StringVar(&o.tasks, "items", "", "JSONL roadmap items")
 	f.StringVar(&o.image, "image", "", "world image")
+	f.StringVar(&o.worldSpecFile, "spec", "", "run spec supplying world and project settings")
 	f.StringVar(&o.dedupeFile, "dedupe-file", "", "JSONL accepted problems to exclude")
 	f.StringVar(&o.out, "out", "", "output directory")
+	f.StringVar(&o.resume, "resume", "", "resume generation in this output directory")
+	f.StringVar(&o.drainFile, "drain-file", "", "stop starting items when this file exists")
 	f.IntVar(&o.lanes, "lanes", 1, "parallel lanes")
 	pulseFlags(f, &o)
 	f.StringVar(&o.metricsAddr, "metrics-addr", "", "loopback metrics HOST:PORT (default off)")
+	f.IntVar(&o.maxInflight, "max-inflight", 0, "maximum concurrent model requests (default lanes)")
 	f.Float64Var(&o.budget, "budget-usd", 0, "budget")
 	f.StringVar(&o.model, "model", "deepseek-flash", "model")
 	f.StringVar(&o.effort, "effort", "low", "reasoning effort")
@@ -1330,7 +1662,9 @@ func parseGenerate(args []string) error {
 	f.Float64Var(&o.minAcceptRate, "min-accept-rate", 0.15, "minimum rolling submission acceptance rate")
 	f.IntVar(&o.canary, "canary", 0, "evaluate yield after the first N items before admitting the rest")
 	f.DurationVar(&o.modelRetryMax, "model-retry-max", 20*time.Minute, "maximum time to retry a model transport outage per request")
-	f.DurationVar(&o.leanTimeout, "lean-timeout", defaultLeanTimeout, "maximum time per Lean check, including queueing")
+	f.DurationVar(&o.leanTimeout, "lean-timeout", defaultGenerateLeanTimeout, "maximum time per Lean check, including queueing")
+	f.DurationVar(&o.stallTimeout, "stall-timeout", 10*time.Minute, "maximum time without lane progress")
+	f.DurationVar(&o.attemptTimeout, "attempt-timeout", 0, "maximum wall time per item (0 disables)")
 	f.StringVar(&o.leanURL, "lean-url", "http://127.0.0.1:18471", "Lean node URL")
 	f.StringVar(&o.nodeSecretFile, "node-secret-file", "", "node shared secret file")
 	f.StringVar(&o.ssh, "lean-ssh", "", "SSH tunnel host")
@@ -1345,9 +1679,42 @@ func parseGenerate(args []string) error {
 	if err := f.Parse(args); err != nil {
 		return err
 	}
+	explicit := map[string]bool{}
+	f.Visit(func(fl *flag.Flag) { explicit[fl.Name] = true })
+	if o.resume != "" {
+		resume, err := filepath.Abs(o.resume)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(resume); err != nil {
+			return err
+		}
+		o.resume = resume
+		if o.out == "" {
+			o.out = resume
+		}
+		flags, err := generateResumeFlags(resume)
+		if err != nil {
+			return err
+		}
+		for name, value := range flags {
+			if explicit[name] || f.Lookup(name) == nil {
+				continue
+			}
+			if err := f.Set(name, fmt.Sprint(value)); err != nil {
+				return fmt.Errorf("resume flag %s: %w", name, err)
+			}
+		}
+	}
+	provider := o.provider
+	if !oneOf(provider, "deepseek", "sail", "openai-plan") && o.baseURL != "" && !isDeepSeek(o.baseURL) {
+		// Legacy generation used provider as a label for custom model endpoints.
+		o.provider = "deepseek"
+	}
 	if err := configureProvider(f, &o); err != nil {
 		return err
 	}
+	o.provider = provider
 	if o.firstTokenTimeout <= 0 || o.followupTokenTimeout <= 0 || o.streamIdleTimeout <= 0 {
 		return fmt.Errorf("timeouts must be positive")
 	}
@@ -1366,16 +1733,29 @@ func parseGenerate(args []string) error {
 	if o.rejectionWarn < 1 || o.rejectionStop < o.rejectionWarn || o.yieldWarmupSubmits < 0 || o.yieldWarmupUSD < 0 || o.yieldWindow < 1 || o.maxUSDPerProblem <= 0 || o.minAcceptRate < 0 || o.minAcceptRate > 1 || o.canary < 0 || math.IsNaN(o.yieldWarmupUSD) || math.IsInf(o.yieldWarmupUSD, 0) || math.IsNaN(o.maxUSDPerProblem) || math.IsInf(o.maxUSDPerProblem, 0) || math.IsNaN(o.minAcceptRate) || math.IsInf(o.minAcceptRate, 0) {
 		return fmt.Errorf("invalid rejection, yield guard, or canary flags")
 	}
-	if o.modelRetryMax <= 0 || o.leanTimeout <= 0 {
-		return fmt.Errorf("timeouts must be positive")
+	if o.modelRetryMax <= 0 || o.leanTimeout <= 0 || o.stallTimeout <= 0 || o.attemptTimeout < 0 {
+		return fmt.Errorf("invalid generate timeout")
 	}
-	keySpecified := false
+	if explicit["max-inflight"] && o.maxInflight <= 0 {
+		return fmt.Errorf("--max-inflight must be positive")
+	}
+	if o.drainFile != "" {
+		absolute, err := filepath.Abs(o.drainFile)
+		if err != nil {
+			return err
+		}
+		o.drainFile = absolute
+	}
+	var keySpecified, providerSpecified bool
 	f.Visit(func(fl *flag.Flag) {
-		if fl.Name == "key-file" {
+		switch fl.Name {
+		case "key-file":
 			keySpecified = true
+		case "provider":
+			providerSpecified = true
 		}
 	})
-	if !keySpecified && o.provider == "deepseek" && !isDeepSeek(o.baseURL) {
+	if !keySpecified && !oneOf(o.provider, "sail", "openai-plan") && !isDeepSeek(o.baseURL) {
 		o.keyFile = ""
 	}
 	if !*sandbox && !*noSandbox {
@@ -1383,12 +1763,24 @@ func parseGenerate(args []string) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	drainSignal := make(chan os.Signal, 1)
+	signal.Notify(drainSignal, syscall.SIGUSR1)
+	defer signal.Stop(drainSignal)
+	o.drainSignal = drainSignal
+	if err := o.configureWorldProject(); err != nil {
+		return err
+	}
 	compiled, err := compileLegacySpec(o, f)
 	if err != nil {
 		return err
 	}
 	if *printSpec {
 		return printRunSpec(os.Stdout, compiled)
+	}
+	if !providerSpecified {
+		// The default backend uses the Chat Completions API, but generation
+		// labels a custom endpoint with its hostname unless a label was saved or supplied.
+		o.provider = ""
 	}
 	return runCompiledLegacy(ctx, compiled, o, *noSandbox, args)
 }

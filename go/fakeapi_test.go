@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -212,12 +213,8 @@ func TestFakeAPIHTTP2Multiplex(t *testing.T) {
 func integrationFixtures(t *testing.T, n int) (string, string, string) {
 	t.Helper()
 	dir := t.TempDir()
-	source := filepath.Join(dir, "source")
-	if e := os.Mkdir(source, 0755); e != nil {
-		t.Fatal(e)
-	}
 	image := filepath.Join(dir, "image.tar.gz")
-	if e := buildImage(image, []string{"tauceti=" + source}); e != nil {
+	if e := buildImage(image, []string{"tauceti=testdata/tauceti-world"}); e != nil {
 		t.Fatal(e)
 	}
 	key := filepath.Join(dir, "key")
@@ -226,7 +223,7 @@ func integrationFixtures(t *testing.T, n int) (string, string, string) {
 	}
 	var lines bytes.Buffer
 	for i := 0; i < n; i++ {
-		task := task{ID: fmt.Sprintf("task%03d", i), Path: "Proof.lean", File: "import Mathlib\n" + strings.Repeat("-- padding for realistic cache behaviour\n", 100) + "theorem foo : True := by\n  sorry\n", Decl: "foo"}
+		task := taskInput{proofTaskInput: proofTaskInput{ID: fmt.Sprintf("task%03d", i), Path: "Proof.lean", File: "import Mathlib\n" + strings.Repeat("-- padding for realistic cache behaviour\n", 100) + "theorem foo : True := by\n  sorry\n", Decl: "foo"}}
 		b, _ := json.Marshal(task)
 		lines.Write(b)
 		lines.WriteByte('\n')
@@ -240,9 +237,17 @@ func integrationFixtures(t *testing.T, n int) (string, string, string) {
 func fakeLean() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var q checkRequest
-		_ = json.NewDecoder(r.Body).Decode(&q)
-		v := checkResult{Accepted: strings.Contains(q.Text, "trivial")}
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		v := checkResult{
+			Accepted: strings.Contains(q.Text, "trivial"), Outcome: "accepted",
+			SHA: digest(q.Text + "\x00" + q.Decl), Decl: q.Decl,
+		}
 		if !v.Accepted {
+			v.Outcome = "error"
+			v.ErrorCount = 1
 			v.Region = "type mismatch"
 		}
 		_ = json.NewEncoder(w).Encode(v)
@@ -281,9 +286,11 @@ func TestRun16LanesFakeAPI(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out")
 	api := newFakeAPI(nil, fakeChaos{Rate500: 0.01})
 	o := runOptions{tasks: tasks, image: image, out: out, model: "mock", effort: "low", leanURL: "http://node", keyFile: key, baseURL: "http://model", modelHTTP: &http.Client{Transport: testTransport{api}}, nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}, lanes: 16, attempts: 1, maxTokens: 64, maxTurns: 10, budget: 0.004, allowPeak: true}
-	if e := runCommand(context.Background(), o); e != nil {
-		t.Fatal(e)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		if err := runCommand(context.Background(), o); err != nil {
+			t.Fatal(err)
+		}
+	})
 	checkIntegration(t, out, api)
 }
 

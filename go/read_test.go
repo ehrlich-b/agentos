@@ -35,7 +35,12 @@ func TestReadTasksMixed(t *testing.T) {
 
 func TestReadInline(t *testing.T) {
 	world := &World{files: map[string]string{"/work/docs/a": "a\nb", "/work/docs/b": "é猫abc", "/work/docs/c": "skipped"}}
-	job := task{ID: "one", Prompt: "Shared preamble\nUnique prompt", Schema: json.RawMessage(summarySchema), Inline: []string{"docs/a", "docs/b", "docs/c"}}
+	job := task{taskInput: taskInput{
+		proofTaskInput: proofTaskInput{ID: "one"},
+		Prompt:         "Shared preamble\nUnique prompt",
+		Schema:         json.RawMessage(summarySchema),
+		Inline:         []string{"docs/a", "docs/b", "docs/c"},
+	}}
 	msg, err := job.readMessage(world, 7)
 	if err != nil {
 		t.Fatal(err)

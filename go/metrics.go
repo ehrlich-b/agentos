@@ -276,10 +276,10 @@ func (m *metricsRegistry) recordJournal(e map[string]any, api bool) {
 		m.add("agentos_tool_calls_total", 1, "tool", tool)
 		m.observe("agentos_tool_seconds", num("duration_ms")/1000, "tool", tool)
 		if tool == "lean_check" {
-			m.add("agentos_lean_checks_total", 1, "outcome", bounded(str("lean_outcome"), "accepted", "error", "infra_error", "timeout", "filtered", "invalid_edit", "review_error", "likely-ok", "likely-error"))
+			m.add("agentos_lean_checks_total", 1, "outcome", bounded(str("lean_outcome"), "accepted", "incomplete", "error", "infra_error", "timeout", "filtered", "invalid_edit", "review_error", "likely-ok", "likely-error"))
 		}
 	case "shell_lean_check":
-		m.add("agentos_lean_checks_total", 1, "outcome", bounded(str("outcome"), "accepted", "error", "infra_error", "timeout", "filtered", "invalid_edit", "review_error", "likely-ok", "likely-error"))
+		m.add("agentos_lean_checks_total", 1, "outcome", bounded(str("outcome"), "accepted", "incomplete", "error", "infra_error", "timeout", "filtered", "invalid_edit", "review_error", "likely-ok", "likely-error"))
 	case "review_verdict":
 		m.add("agentos_review_total", 1, "verdict", bounded(str("verdict"), "likely-ok", "likely-error", "unknown"))
 	case "watchdog":

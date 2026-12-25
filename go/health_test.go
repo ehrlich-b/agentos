@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -62,15 +63,25 @@ func TestOutageRetriesAndRecovers(t *testing.T) {
 	}
 }
 func TestWatchdogPausedDuringBackoff(t *testing.T) {
-	ctx, w := startLaneWatchdog(context.Background(), 30*time.Millisecond)
-	resume := pauseLaneWatchdog(ctx)
-	time.Sleep(50 * time.Millisecond)
-	if ctx.Err() != nil {
-		t.Fatal("watchdog fired during pause")
-	}
-	resume()
-	time.Sleep(10 * time.Millisecond)
-	if w.stop() {
-		t.Fatal("watchdog fired immediately after resume")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, w := startLaneWatchdog(context.Background(), 30*time.Millisecond)
+		defer w.stop()
+		resume := pauseLaneWatchdog(ctx)
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if ctx.Err() != nil {
+			t.Fatal("watchdog fired during pause")
+		}
+		resume()
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+		if ctx.Err() != nil {
+			t.Fatal("watchdog fired immediately after resume")
+		}
+		time.Sleep(20 * time.Millisecond)
+		synctest.Wait()
+		if !w.stop() {
+			t.Fatal("watchdog did not fire at the resumed deadline")
+		}
+	})
 }

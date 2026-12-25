@@ -1,0 +1,642 @@
+{
+  "ls-basic": {
+    "status": 0,
+    "output": "README.md\ndata\nnoeol.txt\nnotes\nsrc\n"
+  },
+  "ls-all": {
+    "status": 0,
+    "output": ".\n..\n.hidden\nREADME.md\ndata\nnoeol.txt\nnotes\nsrc\n"
+  },
+  "ls-multiple": {
+    "status": 0,
+    "output": "data:\nnums.txt\ntable.csv\nx.json\n\nsrc:\nmain.go\nutil.go\n"
+  },
+  "ls-recursive": {
+    "status": 0,
+    "output": "src:\nmain.go\nutil.go\n"
+  },
+  "cat-readme": {
+    "status": 0,
+    "output": "# demo\nhello world\nTODO: write docs\n"
+  },
+  "cat-numbered": {
+    "status": 0,
+    "output": "     1\tpackage main\n     2\t\n     3\timport \"fmt\"\n     4\t\n     5\tfunc main() {\n     6\t\tfmt.Println(\"hello\")\n     7\t}\n"
+  },
+  "head-lines": {
+    "status": 0,
+    "output": "package main\n\nimport \"fmt\"\n"
+  },
+  "tail-lines": {
+    "status": 0,
+    "output": "2\n6\n"
+  },
+  "sed-range": {
+    "status": 0,
+    "output": "\nimport \"fmt\"\n\n"
+  },
+  "grep-line-numbers": {
+    "status": 0,
+    "output": "src/main.go:5:func main() {\nsrc/util.go:4:func add(a, b int) int { return a + b }\nsrc/util.go:6:func sub(a, b int) int { return a - b }\n"
+  },
+  "grep-recursive-prefix": {
+    "status": 0,
+    "output": "./README.md:3:TODO: write docs\n./src/util.go:3:// TODO: tidy\n"
+  },
+  "grep-count": {
+    "status": 0,
+    "output": "2\n"
+  },
+  "grep-recursive-names": {
+    "status": 0,
+    "output": "src/main.go\nsrc/util.go\n"
+  },
+  "grep-extended-pipeline": {
+    "status": 0,
+    "output": "9\n"
+  },
+  "find-name": {
+    "status": 0,
+    "output": "./src/main.go\n./src/util.go\n"
+  },
+  "find-file-count": {
+    "status": 0,
+    "output": "9\n"
+  },
+  "wc-line-total": {
+    "status": 0,
+    "output": "  7 src/main.go\n  6 src/util.go\n 13 total\n"
+  },
+  "awk-sum": {
+    "status": 0,
+    "output": "31\n"
+  },
+  "sort-numeric-unique": {
+    "status": 0,
+    "output": "1\n2\n3\n"
+  },
+  "cut-compact-fields": {
+    "status": 0,
+    "output": "score\n90\n72\n85\n"
+  },
+  "tr-uppercase": {
+    "status": 0,
+    "output": "# DEMO\n"
+  },
+  "sed-pipeline": {
+    "status": 0,
+    "output": "heLLo\n"
+  },
+  "xargs-echo": {
+    "status": 0,
+    "output": "a b c\n"
+  },
+  "shell-for-files": {
+    "status": 0,
+    "output": "src/main.go\nsrc/util.go\n"
+  },
+  "shell-if-file": {
+    "status": 0,
+    "output": "yes\n"
+  },
+  "shell-test-directory": {
+    "status": 0,
+    "output": "dir\n"
+  },
+  "cat-missing": {
+    "status": 1,
+    "output": "cat: missing.txt: No such file or directory\n"
+  },
+  "grep-no-match-status": {
+    "status": 0,
+    "output": "1\n"
+  },
+  "ls-missing": {
+    "status": 2,
+    "output": "ls: cannot access 'nope': No such file or directory\n"
+  },
+  "head-pipe": {
+    "status": 0,
+    "output": "package main\n\n"
+  },
+  "diff-normal-pipe": {
+    "status": 0,
+    "output": "3c3,4\n< import \"fmt\"\n---\n> // TODO: tidy\n"
+  },
+  "shell-arithmetic": {
+    "status": 0,
+    "output": "5\n"
+  },
+  "shell-variable": {
+    "status": 0,
+    "output": "5x\n"
+  },
+  "shell-heredoc": {
+    "status": 0,
+    "output": "hi there\n"
+  },
+  "sed-in-place": {
+    "status": 0,
+    "output": "# demo\nbye world\nTODO: write docs\n"
+  },
+  "mkdir-parents": {
+    "status": 0,
+    "output": "a\na/b\na/b/c\n"
+  },
+  "cp-file": {
+    "status": 0,
+    "output": "r2\n"
+  },
+  "mv-file": {
+    "status": 0,
+    "output": "data\nnoeol.txt\nnotes\nr3\nsrc\n"
+  },
+  "rm-file": {
+    "status": 0,
+    "output": "data\nnoeol.txt\nnotes\nsrc\n"
+  },
+  "shell-append": {
+    "status": 0,
+    "output": "hi\nthere\n"
+  },
+  "grep-basic-matches": {
+    "status": 0,
+    "output": "90\n72\n85\n"
+  },
+  "sort-numeric-key": {
+    "status": 0,
+    "output": "name,score\nbob,72\ncy,85\nada,90\n"
+  },
+  "head-bytes": {
+    "status": 0,
+    "output": "# demo\nhel"
+  },
+  "nl-basic": {
+    "status": 0,
+    "output": "     1\tpackage main\n       \n     2\timport \"fmt\"\n"
+  },
+  "paste-pipeline": {
+    "status": 0,
+    "output": "1+2+3\n"
+  },
+  "ls-count": {
+    "status": 0,
+    "output": "5\n"
+  },
+  "find-exec": {
+    "status": 0,
+    "output": "7 ./src/main.go\n6 ./src/util.go\n"
+  },
+  "shell-command-lookup": {
+    "status": 0,
+    "output": "/usr/bin/grep\n"
+  },
+  "jq-query": {
+    "status": 0,
+    "output": "1\n"
+  },
+  "shell-streams-exit": {
+    "status": 7,
+    "output": "OUTERR"
+  },
+  "shell-false-status": {
+    "status": 0,
+    "output": "1\n"
+  },
+  "shell-errexit": {
+    "status": 1,
+    "output": ""
+  },
+  "sort-compact-reverse": {
+    "status": 0,
+    "output": "9\n6\n5\n"
+  },
+  "grep-include-prefix": {
+    "status": 0,
+    "output": "./src/main.go:5:func main() {\n./src/util.go:4:func add(a, b int) int { return a + b }\n./src/util.go:6:func sub(a, b int) int { return a - b }\n"
+  },
+  "git-status": {
+    "status": 128,
+    "output": "fatal: not a git repository (or any of the parent directories): .git\n"
+  },
+  "git-log": {
+    "status": 128,
+    "output": "fatal: not a git repository (or any of the parent directories): .git\n"
+  },
+  "du-summary": {
+    "status": 0,
+    "output": "36K\t.\n"
+  },
+  "basename-suffix": {
+    "status": 0,
+    "output": "main\nsrc\n"
+  },
+  "awk-print-field": {
+    "status": 0,
+    "output": "b\n"
+  },
+  "awk-field-separator": {
+    "status": 0,
+    "output": "ada\nbob\ncy\n"
+  },
+  "sed-address": {
+    "status": 0,
+    "output": "func add(a, b int) int { return a + b }\nfunc sub(a, b int) int { return a - b }\n"
+  },
+  "grep-context": {
+    "status": 0,
+    "output": "func main() {\n\tfmt.Println(\"hello\")\n}\n"
+  },
+  "head-negative-lines": {
+    "status": 0,
+    "output": "3\n1\n4\n1\n5\n9\n2\n"
+  },
+  "tail-from-line": {
+    "status": 0,
+    "output": "ada,90\nbob,72\ncy,85\n"
+  },
+  "sort-unique-count": {
+    "status": 0,
+    "output": "7\n"
+  },
+  "uniq-count": {
+    "status": 0,
+    "output": "      2 1\n      1 2\n      1 3\n      1 4\n      1 5\n      1 6\n      1 9\n"
+  },
+  "tee-file": {
+    "status": 0,
+    "output": "x\nx\n"
+  },
+  "wc-bytes": {
+    "status": 0,
+    "output": "36 README.md\n"
+  },
+  "cat-partial": {
+    "status": 1,
+    "output": "# demo\nhello world\nTODO: write docs\ncat: missing.txt: No such file or directory\n"
+  },
+  "cat-spaced-name": {
+    "status": 0,
+    "output": "spaces in name\n"
+  },
+  "cat-no-newline": {
+    "status": 0,
+    "output": "no newline\n"
+  },
+  "ls-hidden": {
+    "status": 0,
+    "output": ".hidden\n"
+  },
+  "stat-size": {
+    "status": 0,
+    "output": "36\n"
+  },
+  "file-type": {
+    "status": 0,
+    "output": "README.md: ASCII text\n"
+  },
+  "xargs-compact-limit": {
+    "status": 0,
+    "output": "3\n1\n"
+  },
+  "find-newer": {
+    "status": 0,
+    "output": ""
+  },
+  "shell-home": {
+    "status": 0,
+    "output": "/home/agent\n"
+  },
+  "whoami-basic": {
+    "status": 0,
+    "output": "ehrlich\n"
+  },
+  "shell-current-directory": {
+    "status": 0,
+    "output": "main.go\nutil.go\nfx\n"
+  },
+  "grep-recursive-count": {
+    "status": 0,
+    "output": "1\n"
+  },
+  "sed-tab-replacement": {
+    "status": 0,
+    "output": "name\tscore\nada\t90\n"
+  },
+  "awk-length": {
+    "status": 0,
+    "output": "func add(a, b int) int { return a + b }\nfunc sub(a, b int) int { return a - b }\n"
+  },
+  "rev-readme": {
+    "status": 0,
+    "output": "omed #\ndlrow olleh\nscod etirw :ODOT\n"
+  },
+  "sort-first-key": {
+    "status": 0,
+    "output": "ada,90\n"
+  },
+  "printf-float": {
+    "status": 0,
+    "output": "003.1\n"
+  },
+  "shell-brace-range": {
+    "status": 0,
+    "output": "1 2 3\n"
+  },
+  "shell-array": {
+    "status": 0,
+    "output": "3 b\n"
+  },
+  "shell-here-string": {
+    "status": 0,
+    "output": "y\n"
+  },
+  "shell-type": {
+    "status": 0,
+    "output": "ls is /usr/bin/ls\n"
+  },
+  "timeout-echo": {
+    "status": 0,
+    "output": "ok\n"
+  },
+  "python3-expression": {
+    "status": 0,
+    "output": "1\n"
+  },
+  "curl-network": {
+    "status": 127,
+    "output": "/bin/bash: line 1: curl: command not found\n"
+  },
+  "sudo-list": {
+    "status": 127,
+    "output": "/bin/bash: line 1: sudo: command not found\n"
+  },
+  "apt-get-install": {
+    "status": 127,
+    "output": "/bin/bash: line 1: apt-get: command not found\n"
+  },
+  "ls-almost-all": {
+    "status": 0,
+    "output": ".hidden\nREADME.md\ndata\nnoeol.txt\nnotes\nsrc\n"
+  },
+  "ls-file-directory": {
+    "status": 0,
+    "output": "src\n"
+  },
+  "ls-classify": {
+    "status": 0,
+    "output": "README.md\ndata/\nnoeol.txt\nnotes/\nsrc/\n"
+  },
+  "ls-reverse": {
+    "status": 0,
+    "output": "x.json\ntable.csv\nnums.txt\n"
+  },
+  "ls-files": {
+    "status": 0,
+    "output": "README.md\nsrc/main.go\n"
+  },
+  "cat-number-nonblank": {
+    "status": 0,
+    "output": "     1\tpackage main\n\n     2\timport \"fmt\"\n\n     3\tfunc main() {\n     4\t\tfmt.Println(\"hello\")\n     5\t}\n"
+  },
+  "cat-show-ends": {
+    "status": 0,
+    "output": "# demo$\nhello world$\nTODO: write docs$\n"
+  },
+  "cat-stdin": {
+    "status": 0,
+    "output": "from stdin\n"
+  },
+  "head-multiple": {
+    "status": 0,
+    "output": "==> README.md <==\n# demo\n\n==> data/nums.txt <==\n3\n"
+  },
+  "head-zero": {
+    "status": 0,
+    "output": ""
+  },
+  "head-default": {
+    "status": 0,
+    "output": "no newline"
+  },
+  "tail-multiple": {
+    "status": 0,
+    "output": "==> README.md <==\nTODO: write docs\n\n==> data/nums.txt <==\n6\n"
+  },
+  "tail-bytes": {
+    "status": 0,
+    "output": "ine"
+  },
+  "tail-zero": {
+    "status": 0,
+    "output": ""
+  },
+  "sed-delete": {
+    "status": 0,
+    "output": "# demo\nTODO: write docs\n"
+  },
+  "sed-extended": {
+    "status": 0,
+    "output": "# demo\nworld hello\nTODO: docs write\n"
+  },
+  "sed-expressions": {
+    "status": 0,
+    "output": "# demo\nbye all\nTODO: write docs\n"
+  },
+  "grep-ignore-case": {
+    "status": 0,
+    "output": "# demo\n"
+  },
+  "grep-files-without-match": {
+    "status": 0,
+    "output": "src/main.go\n"
+  },
+  "grep-fixed": {
+    "status": 0,
+    "output": "func add(a, b int) int { return a + b }\nfunc sub(a, b int) int { return a - b }\n"
+  },
+  "grep-invert": {
+    "status": 0,
+    "output": "3\n4\n5\n9\n2\n6\n"
+  },
+  "grep-nomatch": {
+    "status": 1,
+    "output": ""
+  },
+  "grep-missing": {
+    "status": 2,
+    "output": "grep: missing.txt: No such file or directory\n"
+  },
+  "grep-invalid-pattern": {
+    "status": 2,
+    "output": "grep: Invalid regular expression\n"
+  },
+  "find-depth": {
+    "status": 0,
+    "output": "./data\n./notes\n./src\n"
+  },
+  "find-case-insensitive": {
+    "status": 0,
+    "output": "./README.md\n"
+  },
+  "find-print0": {
+    "status": 0,
+    "output": "notes/my notes.txt\u0000"
+  },
+  "find-exec-plus": {
+    "status": 0,
+    "output": " 66 src/main.go\n109 src/util.go\n175 total\n"
+  },
+  "find-size": {
+    "status": 0,
+    "output": "./src/main.go\n./src/util.go\n"
+  },
+  "find-missing": {
+    "status": 1,
+    "output": "find: \u2018nope\u2019: No such file or directory\n"
+  },
+  "wc-no-newline": {
+    "status": 0,
+    "output": " 0  2 noeol.txt\n"
+  },
+  "wc-max-line": {
+    "status": 0,
+    "output": "16 README.md\n"
+  },
+  "wc-stdin": {
+    "status": 0,
+    "output": "3\n"
+  },
+  "sort-numeric-width": {
+    "status": 0,
+    "output": "-2\n8\n11\n100\n"
+  },
+  "sort-reverse": {
+    "status": 0,
+    "output": "9\n6\n5\n4\n3\n2\n1\n1\n"
+  },
+  "sort-check": {
+    "status": 1,
+    "output": "sort: data/nums.txt:2: disorder: 1\n"
+  },
+  "uniq-duplicates": {
+    "status": 0,
+    "output": "1\n"
+  },
+  "uniq-unique": {
+    "status": 0,
+    "output": "2\n3\n4\n5\n6\n9\n"
+  },
+  "cut-delimiter-fields": {
+    "status": 0,
+    "output": "name\nada\nbob\ncy\n"
+  },
+  "cut-characters": {
+    "status": 0,
+    "output": "# d\nhel\nTOD\n"
+  },
+  "cut-bytes": {
+    "status": 0,
+    "output": "# d\nhel\nTOD\n"
+  },
+  "tr-delete": {
+    "status": 0,
+    "output": "name,score\nada,\nbob,\ncy,\n"
+  },
+  "tr-squeeze": {
+    "status": 0,
+    "output": "aa bb\n"
+  },
+  "tr-character-class": {
+    "status": 0,
+    "output": "FOO 123\n"
+  },
+  "awk-begin": {
+    "status": 0,
+    "output": "5\n"
+  },
+  "awk-filter": {
+    "status": 0,
+    "output": "5\n9\n6\n"
+  },
+  "awk-last-field": {
+    "status": 0,
+    "output": "score\n90\n72\n85\n"
+  },
+  "xargs-zero": {
+    "status": 0,
+    "output": "spaces in name\n"
+  },
+  "xargs-limit": {
+    "status": 0,
+    "output": "3 1\n4 1\n5 9\n2 6\n"
+  },
+  "xargs-pipefail": {
+    "status": 0,
+    "output": "3\n1\n4\n1\n5\n9\n2\n6\n"
+  },
+  "xargs-replace": {
+    "status": 0,
+    "output": "[a b]\n[c d]\n"
+  },
+  "diff-identical": {
+    "status": 0,
+    "output": ""
+  },
+  "diff-unified": {
+    "status": 0,
+    "output": "--- src/main.go\t2026-01-01 00:00:00.000000000 +0000\n+++ src/util.go\t2026-01-01 00:00:00.000000000 +0000\n@@ -1,7 +1,6 @@\n package main\n \n-import \"fmt\"\n+// TODO: tidy\n+func add(a, b int) int { return a + b }\n \n-func main() {\n-\tfmt.Println(\"hello\")\n-}\n+func sub(a, b int) int { return a - b }\n"
+  },
+  "diff-brief": {
+    "status": 0,
+    "output": ""
+  },
+  "diff-missing": {
+    "status": 2,
+    "output": "diff: missing.txt: No such file or directory\n"
+  },
+  "git-diff-outside": {
+    "status": 129,
+    "output": "warning: Not a git repository. Use --no-index to compare two paths outside a working tree\nusage: git diff --no-index [<options>] <path> <path>\n\nDiff output format options\n    -p, --patch           generate patch\n    -s, --no-patch        suppress diff output\n    -u                    generate patch\n    -U, --unified[=<n>]   generate diffs with <n> lines context\n    -W, --[no-]function-context\n                          generate diffs with <n> lines context\n    --raw                 generate the diff in raw format\n    --patch-with-raw      synonym for '-p --raw'\n    --patch-with-stat     synonym for '-p --stat'\n    --numstat             machine friendly --stat\n    --shortstat           output only the last line of --stat\n    -X, --dirstat[=<param1>,<param2>...]\n                          output the distribution of relative amount of changes for each sub-directory\n    --cumulative          synonym for --dirstat=cumulative\n    --dirstat-by-file[=<param1>,<param2>...]\n                          synonym for --dirstat=files,<param1>,<param2>...\n    --check               warn if changes introduce conflict markers or whitespace errors\n    --summary             condensed summary such as creations, renames and mode changes\n    --name-only           show only names of changed files\n    --name-status         show only names and status of changed files\n    --stat[=<width>[,<name-width>[,<count>]]]\n                          generate diffstat\n    --stat-width <width>  generate diffstat with a given width\n    --stat-name-width <width>\n                          generate diffstat with a given name width\n    --stat-graph-width <width>\n                          generate diffstat with a given graph width\n    --stat-count <count>  generate diffstat with limited lines\n    --[no-]compact-summary\n                          generate compact summary in diffstat\n    --binary              output a binary diff that can be applied\n    --[no-]full-index     show full pre- and post-image object names on the \"index\" lines\n    --[no-]color[=<when>] show colored diff\n    --ws-error-highlight <kind>\n                          highlight whitespace errors in the 'context', 'old' or 'new' lines in the diff\n    -z                    do not munge pathnames and use NULs as output field terminators in --raw or --numstat\n    --[no-]abbrev[=<n>]   use <n> digits to display object names\n    --src-prefix <prefix> show the given source prefix instead of \"a/\"\n    --dst-prefix <prefix> show the given destination prefix instead of \"b/\"\n    --line-prefix <prefix>\n                          prepend an additional prefix to every line of output\n    --no-prefix           do not show any source or destination prefix\n    --default-prefix      use default prefixes a/ and b/\n    --inter-hunk-context <n>\n                          show context between diff hunks up to the specified number of lines\n    --output-indicator-new <char>\n                          specify the character to indicate a new line instead of '+'\n    --output-indicator-old <char>\n                          specify the character to indicate an old line instead of '-'\n    --output-indicator-context <char>\n                          specify the character to indicate a context instead of ' '\n\nDiff rename options\n    -B, --break-rewrites[=<n>[/<m>]]\n                          break complete rewrite changes into pairs of delete and create\n    -M, --find-renames[=<n>]\n                          detect renames\n    -D, --irreversible-delete\n                          omit the preimage for deletes\n    -C, --find-copies[=<n>]\n                          detect copies\n    --[no-]find-copies-harder\n                          use unmodified files as source to find copies\n    --no-renames          disable rename detection\n    --[no-]rename-empty   use empty blobs as rename source\n    --[no-]follow         continue listing the history of a file beyond renames\n    -l <n>                prevent rename/copy detection if the number of rename/copy targets exceeds given limit\n\nDiff algorithm options\n    --minimal             produce the smallest possible diff\n    -w, --ignore-all-space\n                          ignore whitespace when comparing lines\n    -b, --ignore-space-change\n                          ignore changes in amount of whitespace\n    --ignore-space-at-eol ignore changes in whitespace at EOL\n    --ignore-cr-at-eol    ignore carrier-return at the end of line\n    --ignore-blank-lines  ignore changes whose lines are all blank\n    -I, --[no-]ignore-matching-lines <regex>\n                          ignore changes whose all lines match <regex>\n    --[no-]indent-heuristic\n                          heuristic to shift diff hunk boundaries for easy reading\n    --patience            generate diff using the \"patience diff\" algorithm\n    --histogram           generate diff using the \"histogram diff\" algorithm\n    --diff-algorithm <algorithm>\n                          choose a diff algorithm\n    --anchored <text>     generate diff using the \"anchored diff\" algorithm\n    --word-diff[=<mode>]  show word diff, using <mode> to delimit changed words\n    --word-diff-regex <regex>\n                          use <regex> to decide what a word is\n    --color-words[=<regex>]\n                          equivalent to --word-diff=color --word-diff-regex=<regex>\n    --[no-]color-moved[=<mode>]\n                          moved lines of code are colored differently\n    --[no-]color-moved-ws <mode>\n                          how white spaces are ignored in --color-moved\n\nOther diff options\n    --[no-]relative[=<prefix>]\n                          when run from subdir, exclude changes outside and show relative paths\n    -a, --[no-]text       treat all files as text\n    -R                    swap two inputs, reverse the diff\n    --[no-]exit-code      exit with 1 if there were differences, 0 otherwise\n    --[no-]quiet          disable all output of the program\n    --[no-]ext-diff       allow an external diff helper to be executed\n    --[no-]textconv       run external text conversion filters when comparing binary files\n    --ignore-submodules[=<when>]\n                          ignore changes to submodules in the diff generation\n    --submodule[=<format>]\n                          specify how differences in submodules are shown\n    --ita-invisible-in-index\n                          hide 'git add -N' entries from the index\n    --ita-visible-in-index\n                          treat 'git add -N' entries as real in the index\n    -S <string>           look for differences that change the number of occurrences of the specified string\n    -G <regex>            look for differences that change the number of occurrences of the specified regex\n    --pickaxe-all         show all changes in the changeset with -S or -G\n    --pickaxe-regex       treat <string> in -S as extended POSIX regular expression\n    -O <file>             control the order in which files appear in the output\n    --rotate-to <path>    show the change in the specified path first\n    --skip-to <path>      skip the output to the specified path\n    --find-object <object-id>\n                          look for differences that change the number of occurrences of the specified object\n    --diff-filter [(A|C|D|M|R|T|U|X|B)...[*]]\n                          select files by diff type\n    --output <file>       output to a specific file\n\n"
+  },
+  "git-diff-no-index": {
+    "status": 1,
+    "output": "diff --git a/README.md b/noeol.txt\nindex f70773c..20cbb4d 100644\n--- a/README.md\n+++ b/noeol.txt\n@@ -1,3 +1 @@\n-# demo\n-hello world\n-TODO: write docs\n+no newline\n\\ No newline at end of file\n"
+  },
+  "git-init-status": {
+    "status": 0,
+    "output": "A  README.md\n?? .hidden\n?? data/\n?? noeol.txt\n?? notes/\n?? src/\n"
+  },
+  "shell-while": {
+    "status": 0,
+    "output": "0\n1\n"
+  },
+  "shell-until": {
+    "status": 0,
+    "output": "0\n1\n"
+  },
+  "shell-function": {
+    "status": 0,
+    "output": "hi Ada\n"
+  },
+  "shell-if-else": {
+    "status": 0,
+    "output": "absent\n"
+  },
+  "shell-redirection-error": {
+    "status": 1,
+    "output": "/bin/bash: line 1: missing.txt: No such file or directory\n"
+  },
+  "shell-heredoc-expand": {
+    "status": 0,
+    "output": "hello world\n"
+  },
+  "shell-pipefail": {
+    "status": 1,
+    "output": ""
+  },
+  "shell-unknown-command": {
+    "status": 127,
+    "output": "/bin/bash: line 1: no-such-conformance-command: command not found\n"
+  }
+}

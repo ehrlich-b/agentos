@@ -274,7 +274,7 @@ func TestPlanGenerateLimitStopsDispatch(t *testing.T) {
 	os.WriteFile(items, []byte("{\"id\":\"a\",\"file\":\"Roadmap.lean\",\"line_start\":1}\n{\"id\":\"b\",\"file\":\"Roadmap.lean\",\"line_start\":1}\n"), 0600)
 	var n atomic.Int32
 	client := planTestHTTP(func(req *http.Request, w *httptest.ResponseRecorder) {
-		n.Add(1)
+		request := n.Add(1)
 		var body struct {
 			Reasoning struct {
 				Effort string `json:"effort"`
@@ -283,10 +283,14 @@ func TestPlanGenerateLimitStopsDispatch(t *testing.T) {
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Reasoning.Effort != "xhigh" {
 			t.Errorf("generate reasoning = %+v, err = %v", body.Reasoning, err)
 		}
-		fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_unavailable\"}}}\n\n")
+		if request == 1 {
+			fmt.Fprint(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_unavailable\"}}}\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":30,\"output_tokens\":10}}}\n\n")
 	})
 	o := runOptions{provider: "openai-plan", planTransport: "http", effort: "xhigh", model: "gpt-6-luna", baseURL: planResource, tasks: items, image: image, out: filepath.Join(dir, "out"), lanes: 1, maxTokens: 100, maxTurns: 2, budget: 1, modelHTTP: client, nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	if n.Load() != 1 {
@@ -299,6 +303,34 @@ func TestPlanGenerateLimitStopsDispatch(t *testing.T) {
 	flags, err := resumeFlags(o.out)
 	if err != nil || flags["effort"] != "xhigh" {
 		t.Fatalf("generate flags = %v, err = %v", flags, err)
+	}
+	if !strings.Contains(string(b), `"event":"attempt_interrupted"`) {
+		t.Fatalf("plan-limited attempt was recorded as terminal: %s", b)
+	}
+	// Older journals recorded the same interruption as a terminal attempt.
+	journal := filepath.Join(o.out, "journal.jsonl")
+	older := strings.ReplaceAll(string(b), `"event":"attempt_interrupted"`, `"event":"attempt_end"`)
+	if err := os.WriteFile(journal, []byte(older), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o.resume = o.out
+	if err := runTauCetiGeneration(t, o); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.Load(); got != 3 {
+		t.Fatalf("requests=%d, want one interrupted request and two resumed requests", got)
+	}
+	b, err = os.ReadFile(journal)
+	if err != nil || !strings.Contains(string(b), `"stop_reason":"all_items_done"`) {
+		t.Fatalf("resumed journal: %s (%v)", b, err)
+	}
+	report, err := readReport(o.out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := report.Reconciliation
+	if c.AttemptsInterrupted != 1 || c.AttemptsFinished != 2 || c.AttemptsPending != 0 {
+		t.Fatalf("resumed attempt counts: %+v", c)
 	}
 }
 func TestPlanPriceAndIncompleteUsage(t *testing.T) {
@@ -384,7 +416,7 @@ func TestPlanGenerateToolRoundTrip(t *testing.T) {
 		fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":30,\"output_tokens\":10}}}\n\n")
 	})
 	o := runOptions{provider: "openai-plan", planTransport: "http", model: "gpt-6-luna", baseURL: planResource, tasks: items, image: image, out: filepath.Join(dir, "out"), lanes: 1, maxTokens: 100, maxTurns: 3, budget: 1, modelHTTP: client, nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	if n.Load() != 2 {

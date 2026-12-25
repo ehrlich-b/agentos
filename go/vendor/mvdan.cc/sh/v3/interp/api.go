@@ -120,6 +120,7 @@ type Runner struct {
 	// with no middleware, in which case background statements can expect it
 	// to report a started process via [Runner.reportBgStart].
 	execHandlerIsDefault bool
+	inProcessPipes       bool
 
 	// openHandler is a function responsible for opening files. It must not be nil.
 	openHandler OpenHandlerFunc
@@ -730,6 +731,15 @@ func ExecHandlers(middlewares ...func(next ExecHandlerFunc) ExecHandlerFunc) Run
 	}
 }
 
+// InProcessPipes uses synchronous pipes between commands. Use this only with
+// an exec handler that executes all commands in-process.
+func InProcessPipes() RunnerOption {
+	return func(r *Runner) error {
+		r.inProcessPipes = true
+		return nil
+	}
+}
+
 // TODO(v4): now that [ExecHandlers] allows calling a next handler with changed
 // arguments, one of the two advantages of [CallHandler] is gone. The other is the
 // ability to work with builtins; if we make [ExecHandlers] work with builtins, we
@@ -1101,6 +1111,7 @@ func (r *Runner) Reset() {
 		callHandler:          r.callHandler,
 		execHandler:          r.execHandler,
 		execHandlerIsDefault: r.execHandlerIsDefault,
+		inProcessPipes:       r.inProcessPipes,
 		openHandler:          r.openHandler,
 		readDirHandler:       r.readDirHandler,
 		statHandler:          r.statHandler,
@@ -1409,6 +1420,7 @@ func (r *Runner) subshell(background bool) *Runner {
 		callHandler:          r.callHandler,
 		execHandler:          r.execHandler,
 		execHandlerIsDefault: r.execHandlerIsDefault,
+		inProcessPipes:       r.inProcessPipes,
 		openHandler:          r.openHandler,
 		readDirHandler:       r.readDirHandler,
 		statHandler:          r.statHandler,

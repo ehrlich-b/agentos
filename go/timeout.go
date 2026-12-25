@@ -30,12 +30,16 @@ func (c *modelClient) firstTokenWindow(ctx context.Context) (time.Duration, bool
 	return c.firstTokenTimeout, followup
 }
 
+func doRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	return doHTTP(req, client.Do)
+}
+
 // A misbehaving transport may ignore request cancellation. Isolate only its I/O,
 // so an expired attempt can finish without leaving a worker mutating run state.
-func doRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+func doHTTP(req *http.Request, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
 	ctx := req.Context()
 	if ctx.Value(timedAttemptKey{}) == nil {
-		return client.Do(req)
+		return send(req)
 	}
 	type result struct {
 		response *http.Response
@@ -43,7 +47,7 @@ func doRequest(client *http.Client, req *http.Request) (*http.Response, error) {
 	}
 	ch := make(chan result)
 	go func() {
-		response, err := client.Do(req)
+		response, err := send(req)
 		select {
 		case ch <- result{response, err}:
 		case <-ctx.Done():

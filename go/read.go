@@ -101,7 +101,7 @@ func runTaskMode(o *runOptions, tasks []task) error {
 	}
 	if o.checkMode == "" {
 		o.checkMode = "schema"
-		if hasProof {
+		if hasProof || o.tasksFollow && (o.nodeSecretFile != "" || o.nodeHTTP != nil) {
 			o.checkMode = "lean"
 		}
 	}
@@ -113,6 +113,13 @@ func runTaskMode(o *runOptions, tasks []task) error {
 	case "lean", "review":
 	default:
 		return fmt.Errorf("invalid --check-mode")
+	}
+	if o.checkMode != "lean" {
+		for _, t := range tasks {
+			if t.generatesRows() {
+				return fmt.Errorf("%s tasks require Lean checking", t.Kind)
+			}
+		}
 	}
 	if o.checkMode != "lean" && (o.searchTool || o.ssh != "") {
 		return fmt.Errorf("%s mode cannot use --search-tool or --lean-ssh", o.checkMode)
@@ -172,6 +179,19 @@ func readAnswersFile(dir, name string, repair bool) (map[string]readAnswer, erro
 		rows[row.ID] = row
 		offset += int64(len(line))
 	}
+}
+
+func (r *runState) openAnswers(name string) error {
+	mode := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if r.opts.resume == "" {
+		mode |= os.O_EXCL
+	}
+	f, err := os.OpenFile(filepath.Join(r.opts.out, name), mode, 0600)
+	if err != nil {
+		return fmt.Errorf("open answers: %w", err)
+	}
+	r.answers = f
+	return nil
 }
 
 func (r *runState) acceptRead(row readAnswer) (string, error) {

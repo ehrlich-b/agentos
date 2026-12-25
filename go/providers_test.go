@@ -8,10 +8,77 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestSubQProviderDefaults(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	o := runOptions{provider: "subq", planTransport: "websocket"}
+	if err := configureProviderDefaults(nil, &o); err != nil {
+		t.Fatal(err)
+	}
+	if o.baseURL != "https://api.subq.ai/v1" || o.model != "subq-savant-1.4" ||
+		o.keyFile != filepath.Join(home, ".config", "agentos", "subq.key") ||
+		o.prices() != (tokenPrices{.10, .01, .50}) {
+		t.Fatalf("SubQ defaults: base=%q model=%q key=%q prices=%+v", o.baseURL, o.model, o.keyFile, o.prices())
+	}
+
+	o.baseURL, o.model, o.keyFile = "https://api.deepseek.com", "custom-model", "custom-key"
+	o.price, o.effort = "1,2,3", "high"
+	explicit := map[string]bool{"base-url": true, "model": true, "key-file": true, "price": true, "effort": true}
+	if err := configureProviderDefaults(explicit, &o); err != nil {
+		t.Fatal(err)
+	}
+	if o.baseURL != "https://api.deepseek.com" || o.model != "custom-model" || o.keyFile != "custom-key" ||
+		o.prices() != (tokenPrices{1, 2, 3}) || o.effort != "high" || o.peak() {
+		t.Fatalf("SubQ overrides: base=%q model=%q key=%q prices=%+v effort=%q peak=%t",
+			o.baseURL, o.model, o.keyFile, o.prices(), o.effort, o.peak())
+	}
+	synctest.Test(t, func(t *testing.T) {
+		// Advance from Saturday midnight UTC to Monday during peak hours.
+		time.Sleep(49 * time.Hour)
+		if !(runOptions{provider: "deepseek", baseURL: o.baseURL}).peak() || o.peak() {
+			t.Fatal("SubQ must never charge peak rates, even with a DeepSeek URL")
+		}
+	})
+
+	for _, effort := range []string{"low", "high", "max"} {
+		if !validReasoningEffort("subq", effort) {
+			t.Errorf("SubQ refused effort %q", effort)
+		}
+	}
+	for _, effort := range []string{"", "medium", "xhigh"} {
+		if validReasoningEffort("subq", effort) {
+			t.Errorf("SubQ accepted unsupported effort %q", effort)
+		}
+	}
+	args := []string{"--provider=subq", "--effort=medium", "--no-sandbox", "--check-mode=lean",
+		"--tasks=unused", "--image=unused", "--out=unused", "--budget-usd=1"}
+	if err := parseRun(args); err == nil || !strings.Contains(err.Error(), "invalid reasoning effort") {
+		t.Fatalf("SubQ accepted medium or returned the wrong error: %v", err)
+	}
+
+	for _, keyFile := range []string{"", "none", filepath.Join(home, "missing")} {
+		o.keyFile = keyFile
+		if key, err := readModelKey(o); key != "" || err == nil {
+			t.Errorf("readModelKey with %q must fail for SubQ", keyFile)
+		}
+	}
+	emptyFile := filepath.Join(home, "empty")
+	if err := os.WriteFile(emptyFile, []byte(" \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o.keyFile = emptyFile
+	if key, err := readModelKey(o); key != "" || err == nil {
+		t.Fatal("readModelKey accepted a whitespace-only SubQ key")
+	}
+}
 
 func TestEffortProviderDefaultsAndResume(t *testing.T) {
 	for _, tc := range []struct {
@@ -131,29 +198,31 @@ func TestRetryAfter(t *testing.T) {
 func TestLongStartProtectsWatchdog(t *testing.T) {
 	for _, long := range []bool{false, true} {
 		t.Run(fmt.Sprint(long), func(t *testing.T) {
-			c := newModelClient("http://fake", "")
-			c.longStart = long
-			c.firstTokenTimeout = 200 * time.Millisecond
-			c.client = &http.Client{Transport: testTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fmt.Fprint(w, ": keepalive\n\n")
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
+			synctest.Test(t, func(t *testing.T) {
+				c := newModelClient("http://fake", "")
+				c.longStart = long
+				c.firstTokenTimeout = 200 * time.Millisecond
+				c.client = &http.Client{Transport: testTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					fmt.Fprint(w, ": keepalive\n\n")
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+					select {
+					case <-time.After(80 * time.Millisecond):
+						fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+					case <-r.Context().Done():
+					}
+				})}}
+				ctx, w := startLaneWatchdog(context.Background(), 25*time.Millisecond)
+				result, err := c.request(ctx, map[string]any{})
+				fired := w.stop()
+				if long && (err != nil || fired || result.Message.Content != "ok") {
+					t.Fatalf("%+v %v fired=%v", result, err, fired)
 				}
-				select {
-				case <-time.After(80 * time.Millisecond):
-					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
-				case <-r.Context().Done():
+				if !long && (!fired || err == nil) {
+					t.Fatalf("%+v %v fired=%v", result, err, fired)
 				}
-			})}}
-			ctx, w := startLaneWatchdog(context.Background(), 25*time.Millisecond)
-			result, err := c.request(ctx, map[string]any{})
-			fired := w.stop()
-			if long && (err != nil || fired || result.Message.Content != "ok") {
-				t.Fatalf("%+v %v fired=%v", result, err, fired)
-			}
-			if !long && (!fired || err == nil) {
-				t.Fatalf("%+v %v fired=%v", result, err, fired)
-			}
+			})
 		})
 	}
 }

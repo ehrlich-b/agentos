@@ -2,7 +2,6 @@ package main
 
 // Responses protocol helpers used by the plan-backed model client.
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -137,12 +136,18 @@ func planToolOutput(id, output string) json.RawMessage {
 	b, _ := json.Marshal(map[string]any{"type": "function_call_output", "call_id": id, "output": output})
 	return b
 }
+
+const planEventHistoryLimit = 32
+
 func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
+	return parsePlanSSEWithBudget(r, onToken, 0)
+}
+
+func parsePlanSSEWithBudget(r io.Reader, onToken func(), budget int64) (planResponse, error) {
 	var out planResponse
 	out.completion.Message.Role = "assistant"
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 4096), 65<<20)
-	var data []string
+	scanner := modelSSEScanner(r, 65<<20, budget)
+	var data []byte
 	done := false
 	items := map[int]json.RawMessage{}
 	maxIndex := -1
@@ -151,7 +156,7 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 		if len(data) == 0 {
 			return nil
 		}
-		payload := strings.Join(data, "\n")
+		payload := data[1:]
 		data = nil
 		var event struct {
 			Type        string          `json:"type"`
@@ -190,7 +195,7 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 			Param   string `json:"param"`
 			Message string `json:"message"`
 		}
-		if json.Unmarshal([]byte(payload), &event) != nil {
+		if json.Unmarshal(payload, &event) != nil {
 			return errors.New("invalid Responses SSE")
 		}
 		typ := planSafeMetadata(event.Type)
@@ -198,7 +203,12 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 			typ = ""
 		}
 		if typ != "" {
-			out.eventTypes = append(out.eventTypes, typ)
+			if len(out.eventTypes) == planEventHistoryLimit {
+				copy(out.eventTypes, out.eventTypes[1:])
+				out.eventTypes[len(out.eventTypes)-1] = typ
+			} else {
+				out.eventTypes = append(out.eventTypes, typ)
+			}
 		}
 		diagnostic := func() planDiagnostic {
 			code, message, errorType := event.Response.Error.Code, event.Response.Error.Message, event.Response.Error.Type
@@ -224,11 +234,12 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 			if param == "" {
 				param = event.Param
 			}
-			last := out.eventTypes
-			if len(last) > 5 {
-				last = last[len(last)-5:]
-			}
-			return planDiagnostic{TerminalEvent: typ, ErrorCode: code, ErrorMessage: message, IncompleteReason: event.Response.IncompleteDetails.Reason, ErrorType: errorType, ErrorParam: param, HasError: event.Type == "response.failed" || event.Type == "error", LastEvents: append([]string{}, last...)}
+			d := planEndDiagnostic(typ, out.eventTypes)
+			d.ErrorCode, d.ErrorMessage = code, message
+			d.IncompleteReason = event.Response.IncompleteDetails.Reason
+			d.ErrorType, d.ErrorParam = errorType, param
+			d.HasError = event.Type == "response.failed" || event.Type == "error"
+			return d
 		}
 		switch event.Type {
 		case "response.output_text.delta":
@@ -319,33 +330,36 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 		return nil
 	}
 	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if line == "" {
+		line := bytes.TrimSuffix(scanner.Bytes(), []byte("\r"))
+		if len(line) == 0 {
 			if e := process(); e != nil {
 				return out, e
 			}
-		} else if strings.HasPrefix(line, "data:") {
-			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+			if done {
+				break
+			}
+		} else if field, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			// Keep the first separator so an empty data field still starts an event.
+			data = append(append(data, '\n'), bytes.TrimPrefix(field, []byte(" "))...)
 		}
-	}
-	if e := scanner.Err(); e != nil {
-		last := out.eventTypes
-		if len(last) > 5 {
-			last = last[len(last)-5:]
-		}
-		out.diagnostics = append(out.diagnostics, planDiagnostic{TerminalEvent: "stream ended without response.completed", LastEvents: append([]string{}, last...)})
-		return out, errIncompleteSSE
-	}
-	if e := process(); e != nil {
-		return out, e
 	}
 	if !done {
-		last := out.eventTypes
-		if len(last) > 5 {
-			last = last[len(last)-5:]
+		if err := scanner.Err(); err != nil {
+			if errors.Is(err, errModelResponseTooLarge) {
+				out.completion.Message = Message{Role: "assistant"}
+				out.diagnostics = append(out.diagnostics, planEndDiagnostic(modelResponseTooLarge, out.eventTypes))
+				return out, err
+			}
+			out.diagnostics = append(out.diagnostics, planEndDiagnostic("stream ended without response.completed", out.eventTypes))
+			return out, errIncompleteSSE
 		}
-		out.diagnostics = append(out.diagnostics, planDiagnostic{TerminalEvent: "stream ended without response.completed", LastEvents: append([]string{}, last...)})
-		return out, errIncompleteSSE
+		if err := process(); err != nil {
+			return out, err
+		}
+		if !done {
+			out.diagnostics = append(out.diagnostics, planEndDiagnostic("stream ended without response.completed", out.eventTypes))
+			return out, errIncompleteSSE
+		}
 	}
 	for i := 0; i <= maxIndex; i++ {
 		if raw, ok := items[i]; ok {
@@ -359,6 +373,11 @@ func parsePlanSSE(r io.Reader, onToken func()) (planResponse, error) {
 		}
 	}
 	return out, nil
+}
+
+func planEndDiagnostic(event string, history []string) planDiagnostic {
+	last := history[max(0, len(history)-5):]
+	return planDiagnostic{TerminalEvent: event, LastEvents: append([]string{}, last...)}
 }
 
 // planResponseClient supplies the HTTP exchange independently of run scheduling.
@@ -448,19 +467,23 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 		addModelHeaders(req, c.headers)
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
-		observer, _ := ctx.Value(httpAttemptContextKey{}).(httpAttemptObserver)
+		waited, err := paceHTTPAttempt(ctx)
+		if err != nil {
+			return empty, dropped, err
+		}
+		observer := httpObserver(ctx, waited)
 		id, started := newRunID(), time.Now()
 		if observer != nil {
-			if e := observer(true, id, 1, started, 0, "", 0, 0); e != nil {
+			if e := observer(true, id, 1, started, 0, "", 0, 0, nil); e != nil {
 				return empty, dropped, e
 			}
 		}
 		empty.bytesSent += int64(len(raw))
-		resp, err := doRequest(c.auth.client, req)
+		resp, err := doModelRequest(c.auth.client, req)
 		if err != nil {
 			planDebugEvents(nil, nil)
 			if observer != nil {
-				if e := observer(false, id, 1, started, 0, "network", int64(len(raw)), 0); e != nil {
+				if e := observer(false, id, 1, started, 0, "network", int64(len(raw)), 0, nil); e != nil {
 					return empty, dropped, e
 				}
 			}
@@ -471,18 +494,22 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 		if len(onReads) > 0 {
 			counter.onRead = onReads[0]
 		}
-		finish := func(outcome string) error {
+		finish := func(outcome string, failure *httpErrorFields) error {
 			empty.bytesReceived += counter.n
 			if observer != nil {
-				return observer(false, id, 1, started, resp.StatusCode, outcome, int64(len(raw)), counter.n)
+				return observer(false, id, 1, started, resp.StatusCode, outcome, int64(len(raw)), counter.n, failure)
 			}
 			return nil
 		}
 		if resp.StatusCode == http.StatusUnauthorized && !refreshed {
 			planDebugEvents(nil, nil)
 			empty.diagnostics = append(empty.diagnostics, planDiagnostic{TerminalEvent: "http_error", LastEvents: []string{}})
+			var data []byte
+			if observer != nil {
+				data, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+			}
 			resp.Body.Close()
-			if e := finish("http_401"); e != nil {
+			if e := finish("http_401", modelHTTPError(resp.StatusCode, resp.Header, data)); e != nil {
 				return empty, dropped, e
 			}
 			old := token
@@ -500,7 +527,7 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 		if resp.StatusCode != http.StatusOK {
 			data, _ := io.ReadAll(io.LimitReader(counter, 4096))
 			resp.Body.Close()
-			if e := finish(fmt.Sprintf("http_%d", resp.StatusCode)); e != nil {
+			if e := finish(fmt.Sprintf("http_%d", resp.StatusCode), modelHTTPError(resp.StatusCode, resp.Header, data)); e != nil {
 				return empty, dropped, e
 			}
 			var detail struct {
@@ -544,14 +571,10 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 			}
 			return empty, dropped, &planHTTPError{resp.StatusCode, message}
 		}
-		out, err := parsePlanSSE(counter, onToken)
+		out, err := parsePlanSSEWithBudget(counter, onToken, modelResponseBudget(ctx))
 		resp.Body.Close()
 		if err != nil && len(out.diagnostics) == 0 {
-			last := out.eventTypes
-			if len(last) > 5 {
-				last = last[len(last)-5:]
-			}
-			out.diagnostics = append(out.diagnostics, planDiagnostic{TerminalEvent: "stream ended without response.completed", LastEvents: append([]string{}, last...)})
+			out.diagnostics = append(out.diagnostics, planEndDiagnostic("stream ended without response.completed", out.eventTypes))
 		}
 		for i := range out.diagnostics {
 			d := &out.diagnostics[i]
@@ -581,7 +604,10 @@ func (c *planResponseClient) request(ctx context.Context, model, effort, instruc
 		if err != nil {
 			outcome = "stream"
 		}
-		if e := finish(outcome); e != nil {
+		if errors.Is(err, errModelResponseTooLarge) {
+			outcome = modelResponseTooLarge
+		}
+		if e := finish(outcome, nil); e != nil {
 			return empty, dropped, e
 		}
 		out.httpStatus, out.bytesSent, out.bytesReceived = empty.httpStatus, empty.bytesSent, empty.bytesReceived

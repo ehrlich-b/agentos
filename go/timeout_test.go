@@ -53,13 +53,13 @@ func TestAttemptTimeoutDoesNotBlockOtherLanes(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out")
 	release := make(chan struct{})
 	defer close(release)
-	var canceled atomic.Bool
+	slowRequest := make(chan context.Context, 1)
 	fake := newFakeAPI([]fakeRule{{Tool: "finish", Arguments: json.RawMessage(`{"status":"stuck"}`)}}, fakeChaos{})
 	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		b, _ := io.ReadAll(req.Body)
 		if strings.Contains(string(b), `task000`) {
+			slowRequest <- req.Context()
 			<-req.Context().Done()
-			canceled.Store(true)
 			<-release
 			return nil, req.Context().Err()
 		}
@@ -71,8 +71,16 @@ func TestAttemptTimeoutDoesNotBlockOtherLanes(t *testing.T) {
 	if err := runCommand(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}
-	if time.Since(start) > 3*time.Second || !canceled.Load() {
-		t.Fatalf("run duration %v canceled %v", time.Since(start), canceled.Load())
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("run duration %v", elapsed)
+	}
+	select {
+	case ctx := <-slowRequest:
+		if ctx.Err() == nil {
+			t.Fatal("slow request was not canceled")
+		}
+	default:
+		t.Fatal("slow request did not reach the transport")
 	}
 	data, err := os.ReadFile(filepath.Join(out, "journal.jsonl"))
 	if err != nil {

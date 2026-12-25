@@ -20,6 +20,90 @@ run commands default to `runs/NAME-canary` and `runs/NAME`; both accept `--out`.
 Use `--set backends.arli.max_inflight=3` for an override on either command.
 Passing the same overrides to both commands lets the run reuse the receipt.
 
+### Human approval for virtual sudo
+
+Add a top-level `sudo` object to a run spec to let tasks ask the named person
+to approve virtual commands. For example, this policy refuses `rm` even
+after the person approves it:
+
+```json
+{
+  "sudo": {
+    "approver": "Casey",
+    "timeout": "45s",
+    "policy": {
+      "version": 1,
+      "rules": [
+        {"id": "no-rm", "commands": ["rm"], "when": "always", "message": "rm is unavailable under sudo"}
+      ]
+    }
+  }
+}
+```
+
+The model calls `sudo COMMAND [ARG...]` as a standalone bash tool call. Quote
+arguments literally. Expansions, shell operators on the invocation itself,
+assignments, redirections, and sudo options such as `-u`, `-i`, `-s`, and `-E`
+are refused. `sudo -- COMMAND` ends option parsing. With no approver configured,
+the command is refused immediately and creates no request.
+
+```sh
+agentos report RUN_DIR
+agentos approve RUN_DIR REQUEST_ID --by Casey
+agentos deny RUN_DIR REQUEST_ID --by Casey
+agentos report RUN_DIR --json
+```
+
+Choose one answer using the pending request ID printed by `report`. The supplied
+name must match the spec's approver. The name is a recorded label. Requests are
+written under `sudo-requests/` in the run output and list the task, attempt,
+virtual computer, working directory, and command. The run masks credentials in
+the recorded working directory and command. Approval runs the original command.
+Reports show the answer, elapsed wait, and the name on a human answer. Answers
+are final and expired requests cannot be answered, including after a restart.
+
+A request waits up to `timeout` (30 seconds by default), bounded by the remaining
+attempt, stall, and rental-budget time. Waiting makes no model calls. Denial or
+timeout exits 1 without running the command. With approval and time remaining
+in the task, the command runs once in the virtual world and returns its usual
+output and exit status. Sudo changes no privileges. The declared rules use the
+same version and rule form as
+[`shell-policy.v1.json`](shell-policy.v1.json) and apply in addition to the normal
+shell policy. Provide a rules array, using `[]` for no additional refusals.
+
+### Forking attempts
+
+Set `tasks.fork_after_turn` to a positive turn number and `tasks.attempts`
+to the maximum number of continuations. For example, this task configuration
+shares the first two turns across up to four attempts:
+
+```json
+{"tasks":{"file":"tasks.jsonl","profile":"lean_proof","attempts":4,"max_turns":12,"fork_after_turn":2}}
+```
+
+The checkpoint captures the overlay, shell working directory, and conversation
+after every tool result for the configured turn. The first attempt continues from
+there. Each later attempt starts at turn 3 with the same message prefix and a
+private overlay. On a backend that caches prompts, identical prefix bytes let
+the backend reuse cached tokens. The scheduler stops after an accepted result.
+
+Omit the option or set it to zero to start each attempt from the initial world.
+If a task stops early or its turn limit leaves no continuation, there is no
+checkpoint to reuse. Checkpoints are in memory. On resume the next scheduled
+attempt recreates the checkpoint if it reaches the configured turn. Rejections
+after the checkpoint can stop a branch while leaving other attempts available.
+
+Checkpoint and fork share the immutable image and overlay in constant time.
+On the Tau Ceti image `image-tauceti-b608709-1121.tar.gz`, a fork took about
+62 ns with an empty overlay and 38 ns with 128 files totaling 512 KiB. Both
+cases allocated 128 B per operation. This measurement used Go 1.27.2 on an AMD
+Ryzen 9 6900HX with the image loaded before timing. The benchmark takes an
+optional image path.
+
+```sh
+go test -p 2 -run '^$' -bench '^BenchmarkWorldFork$' -benchmem -benchtime=20000x -cpu=2 -world-image image.tar.gz
+```
+
 ### RH map
 
 Save as `rh-map-1120.json`. The `prompt` profile uses a read-only world and submits
@@ -68,7 +152,14 @@ writes kernel-checked packets. Proof rows may put `project`, `path`, `file`, and
 {
   "version": 1,
   "name": "tauceti-prove",
-  "world": {"image": "image.tar.gz", "access": "overlay"},
+  "world": {"image": "image.tar.gz", "access": "overlay", "cwd": "/work/tauceti"},
+  "project": {
+    "root": "/work/tauceti",
+    "id": "tauceti@3780371ca1bebf9f1c2bb3d753e4bb56c9526023",
+    "allowed_homes": ["TauCeti"],
+    "roadmap_homes": {"TauCetiRoadmap": "TauCeti", "TauCeti": "TauCeti"},
+    "dependency_roots": ["/work/mathlib"]
+  },
   "tasks": {"file": "tasks.jsonl", "profile": "lean_proof", "attempts": 2},
   "verifiers": [{"name": "lean", "type": "lean", "url": "http://127.0.0.1:18471", "secret_file": "~/.config/agentos/node.secret", "when": "inline", "authority": "gate", "on_reject": "feedback"}],
   "backends": [{"name": "deepseek", "provider": "deepseek", "model": "deepseek-flash", "auth": {"type": "key_file", "path": "~/.config/agentos/deepseek.key"}, "billing": "metered", "budget_usd": 1, "max_sessions": 2, "max_inflight": 2}],
@@ -77,10 +168,47 @@ writes kernel-checked packets. Proof rows may put `project`, `path`, `file`, and
 }
 ```
 
-Legacy flag invocations still work. Inspect their equivalent JSON with
+`world.cwd` sets the shell's initial directory and the base for relative review
+paths. It defaults to `/work` and must name a directory in the virtual world.
+`project.root` is the absolute virtual directory for project-relative proof
+task paths and generation outputs. It also defaults to `/work`.
+
+Flag-based proof runs can use `--spec FILE` to load these settings and the
+spec's default image. Inspect the resulting JSON with
 `agentos run --print-spec [legacy flags]`. Use `--no-sandbox`, `--metrics-addr`,
 and `--drain-file` on the CLI. macOS provides the runner's process sandbox.
+
+Legacy flag invocations still work. Inspect their equivalent JSON with
+`agentos run --print-spec [legacy flags]`. The emitted `legacy.mode: "run"`
+selects the same task format when AgentOS opens the spec. For formalization and
+decomposition, validate that JSON with `agentos run SPEC --dry-run` and use
+legacy flags to execute the run. Use `--no-sandbox`, `--metrics-addr`, and
+`--drain-file` on the CLI. macOS provides the runner's process sandbox.
 See SECURITY.md for the isolation boundaries.
+
+### Context options for local thinking models
+
+Proof runs can reduce replayed text with three independent options. A flag-based
+run can add `--replay-reasoning=latest --compact-tool-output --front-load-context`.
+For a positional run spec, use the corresponding `context` keys:
+
+```json
+{"context":{"replay_reasoning":"latest","compact_tool_output":true,"front_load_context":true}}
+```
+
+- `replay_reasoning` defaults to `all`. With `latest`, Chat Completions requests
+  carry the most recent assistant reasoning. Earlier text is omitted, with a
+  short marker wherever DeepSeek-compatible tool histories require a value.
+- `compact_tool_output` defaults to `false`. A later single-file read or edit
+  supersedes earlier results for that path, and a later Lean check supersedes
+  earlier check output. The newest results remain intact. Shell outputs that
+  combine files, search results or unrelated commands are retained.
+- `front_load_context` defaults to `false`. The initial proof task shows the
+  imports, complete target declaration and about 200 surrounding source lines.
+  The full file remains available to the virtual shell and the Lean checker.
+
+Replay changes can shorten the prefix a provider can reuse from its prompt
+cache. The options do not change the requested reasoning effort or output limit.
 
 Build and test offline with Go 1.26 or newer:
 
@@ -92,19 +220,34 @@ GOFLAGS=-mod=vendor GOTOOLCHAIN=local GOCACHE="$PWD/.gocache" GOPROXY=off go tes
 The subcommands are:
 
 ```sh
-agentos image --out image.tar.gz --add 'tauceti=/path/to/project:**/*.lean,*.md,docs/**'
-agentos shell --image image.tar.gz 'ls /work/tauceti'
+agentos image --out project-image.tar.gz --add 'project=/path/to/project:**/*.lean,*.md,docs/**'
+agentos shell --image project-image.tar.gz 'pwd && ls'
+agentos shell --spec tauceti-prove.json 'pwd && ls'
 agentos peak
 agentos node --base /path/to/project --env /path/to/env.sh --listen 127.0.0.1:18471 --slots 2 --work /path/to/work --secret-file /path/to/node-secret
-agentos run --tasks tasks.jsonl --image image.tar.gz --out output --lanes 2 --attempts 2 --budget-usd 1 --lean-url http://127.0.0.1:18471 --node-secret-file /path/to/node-secret --no-sandbox
+agentos run --spec tauceti-prove.json --tasks tasks.jsonl --out output --lanes 2 --attempts 2 --budget-usd 1 --lean-url http://127.0.0.1:18471 --node-secret-file /path/to/node-secret --no-sandbox
 ```
 
-`image` reads real local files. `shell` interprets commands against an in-memory
-copy-on-write world; the image is mounted under `/work`. `run` contacts the
+`agentos image` packs local directories and regular UTF-8 files without NUL
+bytes. It skips symlinks without following them and skips other non-regular
+files. If selected entries are omitted, stderr shows the total, the first ten
+image-relative paths in lexical order with reasons, and the remaining count.
+Paths excluded by the `--add` globs do not count.
+
+Use `agentos image --strict --out image.tar.gz --add 'docs=./docs'` to fail
+on any omission before creating or replacing the archive. By default the
+command writes the image with the remaining entries.
+
+`shell` interprets commands against an in-memory copy-on-write world.
+The image is mounted under `/work`. `run` contacts the
 configured model and Lean endpoints, reads its key file, and writes the journal,
 status, and accepted packets to disk. `node` starts actual Lean processes on
 Linux inside bubblewrap. `--lean-ssh` additionally starts a real SSH tunnel.
 The test suite uses disposable keys and the fake model and Lean handlers.
+
+The node keeps up to 256 MiB of check and elaboration verdicts in `<work>/cache`.
+Use `--cache-max-bytes` to set a different limit in bytes, or set it to `0` for
+unlimited storage. The least recently used verdicts are evicted first.
 
 For the Linux node, `ELAN_HOME` identifies the toolchain (default `~/.elan`),
 and `AGENTOS_LEAN_READONLY_PATHS` may list additional absolute cache paths,
@@ -115,6 +258,18 @@ node requires bubblewrap and `/usr/bin/prlimit`, `nice`, and bash. The jail
 limits and their significant limitations are described in SECURITY.md.
 Use `go test -v` when checking for environment-dependent skips: ordinary
 `go test` suppresses a passing package's skip messages.
+
+Accepted `/check` verdicts include `axioms` in Lean's printed order, with `[]`
+for axiom-free proofs. `command` is the checker argument vector for the
+invocation that printed the list, and `exit` is its exit code. `stdout`
+contains the single verified `#print axioms` report from the checker's
+stdout tail, capped at 20,000 bytes. Output from submitted code and the
+checker's framing markers are excluded. `lean_toolchain` is the version
+reported by `lake env lean --version` inside the jail at startup. `base_sha`
+is the startup revision from the project's `BASE_SHA` file or its Git HEAD.
+Run the node against a fixed base and toolchain for the life of the process.
+`run` preserves these fields in each accepted packet's `check.json`. Older
+packets still load with the fields absent.
 
 On macOS, run the sandbox enforcement tests and collect recent denial logs
 with this command (it prints the logs even if a test fails):
@@ -168,6 +323,64 @@ For example:
 The test suite reuses this handler for a 16-lane run with chaos and tests h2c
 multiplexing over in-memory connections. The separate CLI and socket integration
 test skips when the operating system prohibits local listener binds.
+
+## Numbers
+
+Measurements use the Tau Ceti b608709 proof-burn image with 45,378 files,
+121,489,961 compressed bytes, and 547,533,408 bytes of file contents. The
+benchmark figures are medians of five fresh processes per revision and
+benchmark on Linux amd64, Go 1.27.2, with `GOMAXPROCS=2` and a warm
+filesystem cache. The before measurements use the original in-memory loader.
+Base RSS is sampled immediately after load, using Linux's page-table totals
+when available. A separate forced GC measures live heap.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Base load (s) | 5.722 | 4.537 |
+| Base RSS (bytes) | 896,380,928 | 586,055,680 |
+| Live heap after GC (bytes) | 591,934,384 | 557,438,808 |
+| Total allocated during load (bytes) | 1,952,788,224 | 603,805,824 |
+| Full-image grep (s) | 1.875 | 1.470 |
+| Total allocated during grep (bytes) | 246,245,808 | 33,999,544 |
+| Empty simulacrum creation (ns) | 435.6 | 90.9 |
+| Empty simulacrum allocation (bytes) | 256 | 112 |
+
+Base RSS fell 34.62%. Full-image grep time changed -21.61%.
+
+The fake API accepted all 1,000 answers in 21.005 s. The first request
+arrived at 7.115 s. RSS was 1,060,466,688 bytes at the barrier and peaked
+at 1,123,454,976 bytes. Estimated active overhead was 537,399 bytes each.
+
+Four MiB slabs hold small files as immutable string slices. They avoid
+temporary per-file byte buffers, string copies, and most per-file allocation
+padding.
+Directory indexing records each entry once. Grep reads one line at a time
+from the shared text. Empty simulacra share the base and allocate their
+overlay maps and shell census when first needed.
+
+The soak runs a read-only spec against the in-process fake API. Each
+simulacrum reads the shared README and submits one schema-checked answer.
+A barrier at the first model request holds all 1,000 simulacra active at
+once. Time to first request includes image load and run setup. Peak RSS
+includes the base, the runner, transcripts, and the fake API. The per-active
+simulacrum estimate is the peak RSS above the median base-only RSS divided
+by 1,000.
+
+Run from `go/` with an absolute image path:
+
+```sh
+export AGENTOS_DENSITY_IMAGE="$(pwd)/image.tar.gz"
+export GOFLAGS=-mod=vendor GOTOOLCHAIN=local GOPROXY=off GOMAXPROCS=2
+for bench in BaseLoad FullImageGrep; do
+  go test -p 2 -run '^$' -bench "^BenchmarkDensity${bench}$" -benchtime=1x -count=1 -benchmem -v .
+done
+go test -p 2 -run '^$' -bench '^BenchmarkDensityWorldFork$' -benchtime=500000x -count=1 -benchmem .
+go test -p 2 -run '^TestDensitySoak$' -count=1 -v .
+```
+
+The full-image grep benchmark counts literal `theorem` matches through
+the shell's grep implementation with benchmark-only scan limits. Its output
+digest is compared across revisions.
 
 ## Providers
 
@@ -259,10 +472,16 @@ model uses bash between submissions. `max_turns` sets the per-attempt limit
 when present. Otherwise the run's `--max-turns` applies.
 
 An all-read file defaults to `--check-mode schema` and needs no Lean endpoint
-or secret. Mixed files use `lean` or `review` for their proof rows and schema
-validation for their read rows. `OUT/answers.jsonl` records each accepted
-answer with the provider, model, turns, usage, and cost of the accepting
-attempt. `agentos report OUT` includes spending across all attempts.
+or secret. With `--tasks-follow` and `--node-secret-file`, the default is `lean`
+so a run can accept proof rows appended after startup. Set `--check-mode schema`
+to restrict a follow run to read rows. Mixed files use `lean` or `review` for
+their proof rows and schema validation for their read rows. Resuming a follow
+run restores its recorded check mode. Start a new run to accept proof rows
+after a follow run recorded `schema`.
+
+`OUT/answers.jsonl` records each accepted answer with the provider, model,
+turns, usage, and cost of the accepting attempt. `agentos report OUT` includes
+spending across all attempts.
 `agentos run --resume OUT --no-sandbox` skips tasks with saved answers. Repeat
 any inline `--header` flags from the original command when resuming. The
 journal excludes their values. `--canary N` runs only the first N input rows,
@@ -425,7 +644,75 @@ Every `journal.jsonl` line has `ts` (UTC RFC 3339 with milliseconds), `run` (ran
 
 Each started attempt writes `transcripts/<task>/<attempt>.jsonl.gz`. Each JSONL record contains a `run` ID and `turn`. `message` records contain the initial system and user messages or a tool result (including its call ID); `completion` records contain the assistant message, reasoning, tool calls and arguments, usage, cost, finish reason, and any request error. The writer flushes each record and closes the gzip stream on attempt exit. Reusing an output directory appends a gzip member, so filter by run ID when reading an attempt from multiple runs. Transcripts contain the full conversation and tool output; protect them accordingly.
 
-In task attempts, `lean_check [path]` in the virtual shell uses the same validation, cache and node as the Lean tool. In standalone `agentos shell` there is no task to check. `find -print0`, `xargs -0` and `xargs -I{}` support paths containing whitespace; Python and Perl are unavailable.
+In task attempts, `lean_check [path]` in the virtual shell uses the same validation, cache and node as the Lean tool. In standalone `agentos shell` there is no task to check. Python and Perl are unavailable.
+
+#### Text commands
+
+The virtual shell uses C.UTF-8 text behavior. Short switches can be grouped
+and a value can follow its option directly or as the next argument. For long
+options, use `=` or the next argument for a value. `--` ends option parsing.
+Unsupported switches exit nonzero with an `unsupported option` diagnostic.
+
+| Command | Supported options and operands |
+| --- | --- |
+| `cat` | `-A/--show-all`, `-b/--number-nonblank`, `-e`, `-E/--show-ends`, `-n/--number`, `-s/--squeeze-blank`, `-t`, `-T/--show-tabs`, `-v/--show-nonprinting`. Numbering and blank-line squeezing span inputs. |
+| `sort` | `-b/--ignore-leading-blanks`, `-f/--ignore-case`, `-k/--key`, `-n/--numeric-sort`, `-r/--reverse`, `-s/--stable`, `-t/--field-separator`, `-u/--unique`. A key takes a field range with optional character positions and `bfnr` modifiers. A separator takes one byte or `\0`. |
+| `head`, `tail` | `-c/--bytes`, `-n/--lines`, `-q/--quiet/--silent`, `-v/--verbose`. A leading `-NUM` selects a line count. A negative `head` count omits from the end and a `+` count starts `tail` at that position. |
+| `cut` | `-b/--bytes`, `-c/--characters`, `-d/--delimiter`, `-f/--fields`, `-s/--only-delimited`. Both `-b` and `-c` select bytes. |
+| `nl` | `-b/--body-numbering` with `a`, `t` or `n`. Supports default section delimiters. |
+| `wc` | `-c/--bytes`, `-l/--lines`, `-m/--chars`, `-w/--words`. |
+| `basename` | `-a/--multiple`, `-s/--suffix`, `-z/--zero`. `-s` also enables multiple operands. |
+| `tr` | `-d/--delete`. Byte sets support ranges, character classes, escapes and octal bytes. |
+| `uniq` | `-c/--count`, `-d/--repeated`, `-i/--ignore-case`, `-u/--unique`. Accepts one input. Use redirection for file output. |
+| `ls` | `-1`, `-a/--all`, `-A/--almost-all`, `-d/--directory`, `-l`, `-r/--reverse`, `-R/--recursive`. |
+
+`TestGNUTextCommands` compares stdout, stderr and status against 59 recorded
+Bash 5.2 and GNU coreutils 9.7 results in `testdata/gnu-text-commands.json`.
+
+#### Search and comparison commands
+
+`agentos commands` lists the virtual PATH programs in alphabetical order.
+Each row contains the program and its embedded definition filename, separated
+by a tab. A `-` marks programs without a versioned definition. `egrep` and
+`fgrep` share [grep.v1.json](commands/grep.v1.json).
+
+Set `command_options` at the top level of a run spec to limit the options
+available in its task shells.
+
+```json
+"command_options": {
+  "rg": ["--files", "--line-number", "--glob"],
+  "grep": []
+}
+```
+
+Use the canonical command name and list any spelling of each allowed option.
+Allowing `--line-number` also allows `-n`, including in a short cluster. An
+empty array allows operands only. A command omitted from the map keeps its
+default options. Aliases, explicit virtual executable paths, nested shells,
+`find -exec`, and `xargs` use the same ceiling. A disabled option exits with
+status 2 and rolls back the shell invocation's virtual filesystem changes.
+
+| Command | Supported options and expressions |
+| --- | --- |
+| `grep`, `egrep`, `fgrep` | [grep.v1.json](commands/grep.v1.json) lists the short and long spellings, including context options, `--glob`, `--include`, and `--exclude`. |
+| `rg` | [rg.v1.json](commands/rg.v1.json) lists the short and long spellings, including `--files`, `--glob`, and `--max-count`. Search is recursive and prints file-and-line prefixes by default. `--files` lists paths and `--hidden` includes dotfiles during that traversal. |
+| `find` | `-name -iname -path -type -maxdepth -mindepth -newer -empty -size -prune -print -print0 -exec`. Expressions support implicit and explicit AND (`-a`, `-and`), OR (`-o`, `-or`), negation (`!`, `-not`), parentheses and a leading `--`. Use `-exec COMMAND {} \;` for one call per match or `-exec COMMAND {} +` for batches. |
+| `xargs` | `-0/--null`, `-r/--no-run-if-empty`, `-n/--max-args`, `-I/--replace` and `--`. The `find -print0 \| xargs -0` idiom preserves spaces and newlines in pathnames. |
+| `diff` | Normal output by default or with `--normal`, `-u/--unified` for three lines of context, `-q/--brief` for a difference summary and `--`. Exit status is 0 for identical inputs, 1 for differences and 2 for errors. |
+
+Unsupported options exit nonzero. Search reports option, operand, and regexp
+errors with the definition filename. Use `--` before operands that start with
+a dash. Include and exclude globs without a slash match basenames. Globs with
+a slash match resolved virtual paths, relative to the working directory unless
+the glob is absolute. In `rg`, an exclusion takes precedence over an inclusion.
+In `grep`, the last matching filter wins.
+
+Both `find -exec` and `xargs` resolve executable paths in the virtual filesystem and support `echo` and `printf` by name. `find -exec … \;` and `xargs -I` check the expanded argument size before allocating replacements. An oversized `find -exec` expansion stops traversal, reports `find: command too long` and exits with status 1.
+
+Recursive traversal uses the virtual filesystem's sorted order. `agentos image` preserves empty directories and source modification times. With a glob filter, it includes the mount directory, matching directories and the parents of included entries. Overlay writes use a deterministic clock. Unified diffs print timestamps in UTC. Repeated lines can admit multiple valid edit scripts. Diff comparisons refuse directory pairs and inputs beyond the comparison limits. Grep regular expressions use Go's regexp engine, with a basic-regexp translation for `grep`.
+
+`TestSimSearchGNUParity` builds and loads a world image from the fixture and compares stdout, stderr and exit status against 93 recorded cases under `testdata/search-gnu`. The reference commands ran under GNU Bash 5.2, coreutils 9.7, grep 3.11, findutils 4.10 and diffutils 3.10 with the C locale and UTC timestamps. From `go/`, run `python3 testdata/search-gnu/record.py --check` to verify the recording against host tools or omit `--check` to print a new recording.
 
 `agentos run --search-tool` opt-in adds `lean_search` to the lane's tools and
 prompt. To query, edit the assigned proof with `exact?` or `apply?` at the
@@ -475,12 +762,35 @@ for returned usage. If a stream omits usage, the equivalent excludes unknown
 tokens. Enable vLLM `--enable-prompt-tokens-details` for cached-token pricing;
 if the field is absent, all reported prompt tokens are priced as uncached.
 `--max-inflight` limits model requests independently of lanes and sizes the
-HTTP/1.1 connection pool. The client reuses idle connections; the server or SSH
+HTTP/1.1 connection pool. For a flag-based `run`, including `--tasks-follow`,
+`--max-inflight-file PATH` reads one integer at startup and every 15 seconds.
+It clamps the value to the lane count with a minimum of one. A higher cap
+admits waiting lanes immediately. A lower cap lets existing requests finish
+and pauses admission until the count falls below it. A missing or invalid file
+keeps the last good limit. Before the first good read, the cap comes from
+`--max-inflight` bounded by the lane count. The journal records applied
+changes as `inflight_limit` and changes in read errors as `inflight_file_error`.
+The client reuses idle connections. The server or SSH
 tunnel can close them, in which case the next request reconnects. `--first-token-timeout` (default 10m) bounds the wait for the first model
 token, including prefill; `--stream-idle-timeout` (default 2m) bounds inactivity
 once streaming begins. Both accept Go durations and must be positive. The run
 context can also cancel requests. Non-DeepSeek endpoints skip the peak gate
 and need no key unless an explicit `--key-file` is supplied.
+
+For a plain `run --provider=subq`, pass `--subq-shared-slot-dir DIR` and
+`--subq-shared-cap N` to coordinate HTTP attempts across processes. Choose a
+dedicated, existing mode-0700 directory on a local filesystem. Each jail must
+see the same directory and use the same cap. Runs with the same API credential
+and service URL share slots even when their key files differ. Add
+`--subq-quota-group NAME` to every run that participates in a common quota
+across credentials. Supply the same group name when resuming those runs.
+
+A shared slot is held from HTTP dispatch through response close. Kernel file
+locks release automatically when a process exits. Keep the directory and its
+entries in place while any participant is running. To change the cap, stop the
+participants and configure them all with a new private directory. The local
+`--max-inflight` limit still applies. Time in the shared queue counts toward
+`--attempt-timeout` and is excluded from the inactivity and first-token timers.
 
 The measured run 2–4 averages of 161–233 KB per request imply 1.288–1.864,
 3.864–5.592, and 7.084–10.252 Mbps of upstream payload at 1, 3, and 5.5
@@ -561,6 +871,26 @@ Lean requests, records `attempt_timeout`, and moves the lane on. A transport
 that ignores cancellation may continue running in the background, but cannot
 hold the lane or run open.
 
+For a plain single-backend, token-priced Lean proof run, including
+`--tasks-follow`, use `--budget-drain-grace 30s` to stop intake once settled
+spend plus the next request estimate exceeds `--budget-usd`. Requests wait
+when outstanding reservations alone would exceed the cap. A budget stop
+blocks new attempts and model HTTP tries, including retries. In-flight
+calls and Lean checks can finish during the grace period. The journal records
+`stop_reason: budget` and the unfinished task IDs. Resume with a budget that
+covers the recorded spend and the remaining work. The default of zero keeps
+the existing per-attempt budget policy.
+
+For runs that use a Lean node, `--lean-stall` (default 15m, 0 disables)
+pauses new attempts when checks are outstanding and the node has returned no
+verdict for that long. The journal records `node_stall` and the next decoded
+verdict records `node_up`, reopening admission. Outstanding checks stay open
+until their usual deadlines and keep any verdicts they receive. A check
+affected by the stall that ends without a verdict ends its attempt as
+`infra_error`. If every outstanding check ends before the node responds,
+the run drains and leaves queued tasks for resume. The unresolved stall is
+reported in `status.json`.
+
 These controls do not yet provide crash resume, outage-aware backoff, health
 classification, or proof of 256-lane reliability. A drained run cannot yet be
 resumed. Do not rely on them for the H200 rental without completing those
@@ -589,15 +919,23 @@ is 2097152 KiB; override it with `SOAK_RSS_BOUND_KIB`. `SOAK_DIR` and
 `--no-sandbox` and only its generated trusted fixture; see SECURITY.md.
 ### Generating roadmap problems
 
-`agentos generate` reads roadmap items from JSONL and runs one model lane per
-item. Lanes can use the virtual shell, `lean_elab`, and `submit_problem`. The
+`agentos generate --spec FILE` reads roadmap items from JSONL and runs one
+model lane per item. The run spec supplies the default image, shell directory,
+and project settings. Use `--image` to select a different image. Set
+`project.id` to the pinned identifier written into generated task rows.
+`project.allowed_homes` lists permitted project-relative directories and
+their subdirectories. Use `"."` to allow the entire project.
+`project.dependency_roots` optionally lists absolute virtual paths to
+dependencies. The project root and each dependency root must contain Lean
+source. The generator resolves import names relative to these roots.
+
+Lanes can use the virtual shell, `lean_elab`, and `submit_problem`. The
 model request retries connection failures, interrupted streams, timeouts, and
 HTTP 502/503/504 with capped exponential backoff for 20 minutes by default.
 Set `--model-retry-max` to a positive Go duration to change the per-request
 retry window. If it expires, generation stops with the active item marked
-`model_unavailable` and pending items canceled; use a fresh output directory
-and select the remaining items to restart. Refusals and invalid output retain
-their existing handling.
+`model_unavailable` and pending items canceled. Resume the output directory
+to retry unfinished items.
 The node's authenticated `/elab` endpoint elaborates statements without an axiom
 check. Submission checks the file and rejects unused-variable warnings, duplicate names
 and normalized signatures, and proofs closed by `exact?`, `simp`, `aesop`,
@@ -613,19 +951,38 @@ file's parent directory or a subdirectory; sibling files are allowed. Declaratio
 may use any namespace or be at the root, but `AgentOS` and `Sketch*` path and
 namespace components are forbidden. For legacy items `lean_home` is used when supplied. Lean may suppress
 unused-variable warnings for a `sorry` body, so this lint check does not prove
-that every hypothesis is necessary. Legacy
-items without `lean_home` derive the area from a `TauCetiRoadmap/` or `TauCeti/`
-file path. If no area can be inferred, submission is rejected until the item
-supplies `lean_home`. These textual checks are
+that every hypothesis is necessary. Legacy items without `lean_home` derive
+the area using `project.roadmap_homes`. Its keys are roadmap path prefixes
+and its values are project-relative homes. The longest matching prefix is
+replaced with its configured home. If no area can be inferred, the item must
+supply `lean_home` for submission. These textual checks are
 conservative approximations, not a Lean parser or a semantic equivalence test.
 
 Pass `--dedupe-file ACCEPTED.jsonl` to exclude previously accepted statements. Each nonempty JSONL row must contain an inline Lean `file` and its target `decl`, or a complete declaration including its proof in `statement`; invalid rows fail the run. The task row also contains a SHA-256 `statement_hash`. Duplicate admission is serialized across lanes. Hashing ignores whitespace and normalizes explicit named declaration binders, but is a lexical approximation: it does not normalize binders nested in propositions or infer surrounding Lean context. It can miss equivalent statements and requires review.
 
 Pass the same connection and sandbox options as `run`, replacing `--tasks`
-with `--items`. Use a fresh output directory: generation creates
-`tasks-gen.jsonl` exclusively so an existing task list is not silently
-replaced. `problems/<item>/` contains the submitted Lean files; `status.json`
-and `journal.jsonl` record counts, costs, checks and rejection reasons.
+with `--items`. Use a fresh output directory for a new run. To restart, pass
+`--resume DIR` with the same sandbox choice. Resume inherits saved options and
+verifies the roadmap, image, and model settings. Older generate journals
+require the original options. Resume skips completed and skipped items,
+preserves accepted rows and statement hashes, and continues unfinished nodes
+at the next unprocessed sketch. The new attempt starts a fresh conversation.
+You can adjust the budget, concurrency and timeouts when resuming.
+
+`--max-inflight` limits concurrent model requests and defaults to the lane count.
+`--stall-timeout` (default 10m) bounds time without model stream bytes or
+completed tools, excluding waits for model admission and Lean checks.
+`--attempt-timeout` bounds wall time per item, including those waits (default 0,
+disabled). Creating `--drain-file PATH` stops new items from starting and lets
+active items finish. To resume with the marker still present, pass
+`--drain-file=""`. With the macOS sandbox, put the marker inside the output directory.
+
+`problems/<item>/` contains the submitted Lean files. `tasks-gen.jsonl`
+records the request model and the provider label (set with `--provider`, or
+inferred from the model URL). `transcripts/<item>/1.jsonl.gz` contains redacted
+conversation and shell history. `journal.jsonl` records shell commands and
+tool results, and `agentos report --json DIR` reports generate mode, the number
+of accepted problems, and cost per accepted problem.
 
 The generator detects repeated rejected submissions per item. Consecutive
 submissions in the same rejection class produce an escalation on the third
@@ -680,12 +1037,62 @@ can reach its turn or budget limit before covering its input; the runtime
 cannot guarantee that a problem takes fewer than 100 turns to prove. Inspect
 the outputs before using them.
 
-For example, with `ITEMS`, `IMAGE` and `NODE_SECRET_FILE` set to local files,
+For example, with `SPEC`, `ITEMS`, `IMAGE` and `NODE_SECRET_FILE` set to local files,
 and the node reachable at the default loopback URL:
 
 ```sh
 head -n 20 "$ITEMS" > /tmp/agentos-pilot-items.jsonl
-./agentos generate --items /tmp/agentos-pilot-items.jsonl --image "$IMAGE" \
+./agentos generate --spec "$SPEC" --items /tmp/agentos-pilot-items.jsonl --image "$IMAGE" \
   --out runs/generate-pilot --lanes 8 --budget-usd 1 --model deepseek-flash \
   --effort low --max-turns 100 --node-secret-file "$NODE_SECRET_FILE"
 ```
+
+## Offline commit scoreboard
+
+From the repository root, run `./go/scoreboard.sh --report-only` to write
+`scoreboard.json`. Use `--output PATH` to choose a destination or `--selftest`
+to check strict exit behavior without running Go tests. The default strict
+mode exits nonzero for test or matrix failures, search errors, or a search
+p95 over 300 ms. Both executions write the measured results, including failures.
+The harness uses the local Go toolchain and vendored dependencies. Test doubles
+use in-process transports or loopback sockets. An optional `GOCACHE` can reuse
+compiled packages. Test files and the test process home live under `TMPDIR`.
+
+Test counts include each named test and subtest once. Search p95 includes all
+16 calls in one concurrent batch, including cap and busy errors. The virtual
+search fixture contains 10,000 source files and exactly 510 MiB of source text.
+The matrix publishes each required test's result. Missing tests and skipped
+checks keep their scenario from passing. To add coverage for the remaining
+providers, supply `TestScoreboardSailFlex` and `TestScoreboardOpenAIPlanWSFallback`
+under the `scoreboard` build tag with offline transport and reconciliation
+assertions. The isolated Linux namespace probe runs unprivileged on supported
+hosts and is blocked on the host named exactly `forge`.
+
+## Generate proof tasks
+
+The `run` command with legacy flags accepts `kind: "decompose"` and
+`kind: "formalize"` alongside ordinary proof tasks. Both use
+`--check-mode lean`.
+
+- Add `kind: "decompose"` to a target theorem task. The runner inserts
+  `-- BEGIN HELPERS` and `-- END HELPERS` immediately above the target when
+  the file has no helper markers. The worker edits that region and the target
+  proof. Lean checks the file and audits the dependencies of the target
+  and the independent helper statements.
+- Pass cited corpus JSONL as `--tasks`. New corpus rows opt in with
+  `"formalize": true`. The runner selects `corpus: "proofwiki"` for `np1123-`
+  IDs and accepts `stx1123-` rows under the legacy rules.
+  It uses `import Mathlib` on base `b608709` and puts the source and citation
+  in a docstring. A prepared `kind: "formalize"` task can provide a narrower
+  Mathlib import list and the same `theorem name : _ := sorry` skeleton.
+  Select a model endpoint that serves the worker and the fidelity model.
+  `--fidelity-model` defaults to `gpt-6.2-sol`. The default is available
+  through `--provider openai-plan`. The node reports trivial statements and
+  records a lemma when Mathlib search closes the goal. Only a novel,
+  elaborated statement with a fidelity verdict of `match` is exported.
+
+Each accepted generator writes `OUT/feed/ID.tasks.jsonl` atomically. Point the
+proof feed reader at that directory. Helper rows carry their target as
+`parent` with incremented `dag_depth`. Formalizations append `.proof` to
+the source ID so the proof is a distinct task, with depth zero. Generated
+rows have proof stubs and go through the ordinary proof check when admitted.

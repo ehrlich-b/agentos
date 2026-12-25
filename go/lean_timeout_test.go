@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -27,40 +28,45 @@ func (n contextAwareNode) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-// Scale down the old watchdog interval so the test exercises a long queue without a 10-minute sleep.
+// Advance the test clock through a queue delay longer than the watchdog interval.
 func TestQueuedLeanCheckOutlivesWatchdog(t *testing.T) {
 	for _, tool := range []string{"lean_check", "bash"} {
 		t.Run(tool, func(t *testing.T) {
-			image, key, tasks := integrationFixtures(t, 1)
-			args := json.RawMessage(`{}`)
-			if tool == "bash" {
-				args = json.RawMessage(`{"command":"lean_check"}`)
-			}
-			model := newFakeAPI([]fakeRule{
-				{Turn: 1, Tool: "edit_file", Arguments: json.RawMessage(`{"path":"Proof.lean","old_string":"sorry","new_string":"trivial"}`)},
-				{Turn: 2, Tool: tool, Arguments: args},
-				{Turn: 3, Tool: "finish", Arguments: json.RawMessage(`{"status":"proved"}`)},
-			}, fakeChaos{})
-			node := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				select {
-				case <-time.After(100 * time.Millisecond):
-				case <-req.Context().Done():
-					return
+			synctest.Test(t, func(t *testing.T) {
+				image, key, tasks := integrationFixtures(t, 1)
+				args := json.RawMessage(`{}`)
+				if tool == "bash" {
+					args = json.RawMessage(`{"command":"lean_check"}`)
 				}
-				_ = json.NewEncoder(w).Encode(checkResult{Accepted: true, Outcome: "accepted"})
+				model := newFakeAPI([]fakeRule{
+					{Turn: 1, Tool: "edit_file", Arguments: json.RawMessage(`{"path":"Proof.lean","old_string":"sorry","new_string":"trivial"}`)},
+					{Turn: 2, Tool: tool, Arguments: args},
+					{Turn: 3, Tool: "finish", Arguments: json.RawMessage(`{"status":"proved"}`)},
+				}, fakeChaos{})
+				node := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					select {
+					case <-time.After(100 * time.Millisecond):
+					case <-req.Context().Done():
+						return
+					}
+					_ = json.NewEncoder(w).Encode(checkResult{Accepted: true, Outcome: "accepted"})
+				})
+				out := filepath.Join(t.TempDir(), "out")
+				o := runOptions{tasks: tasks, image: image, out: out, keyFile: key, baseURL: "http://model", leanURL: "http://node", modelHTTP: &http.Client{Transport: testTransport{model}}, nodeHTTP: &http.Client{Transport: contextAwareNode{node}}, lanes: 1, attempts: 1, maxTokens: 1024, maxTurns: 5, budget: 1, stallTimeout: 30 * time.Millisecond, leanTimeout: time.Second}
+				if err := runCommand(context.Background(), o); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(filepath.Join(out, "packets/task000/meta.json")); err != nil {
+					t.Fatal(err)
+				}
+				journal, err := os.ReadFile(filepath.Join(out, "journal.jsonl"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(journal), `"event":"watchdog"`) {
+					t.Fatalf("watchdog fired: %s", journal)
+				}
 			})
-			out := filepath.Join(t.TempDir(), "out")
-			o := runOptions{tasks: tasks, image: image, out: out, keyFile: key, baseURL: "http://model", leanURL: "http://node", modelHTTP: &http.Client{Transport: testTransport{model}}, nodeHTTP: &http.Client{Transport: contextAwareNode{node}}, lanes: 1, attempts: 1, maxTokens: 1024, maxTurns: 5, budget: 1, stallTimeout: 30 * time.Millisecond, leanTimeout: time.Second}
-			if err := runCommand(context.Background(), o); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := os.Stat(filepath.Join(out, "packets/task000/meta.json")); err != nil {
-				t.Fatal(err)
-			}
-			journal, _ := os.ReadFile(filepath.Join(out, "journal.jsonl"))
-			if strings.Contains(string(journal), `"event":"watchdog"`) {
-				t.Fatalf("watchdog fired: %s", journal)
-			}
 		})
 	}
 }
@@ -89,9 +95,11 @@ func TestLeanTimeoutReturnsToolErrorAndCanRetry(t *testing.T) {
 			})
 			out := filepath.Join(t.TempDir(), "out")
 			o := runOptions{tasks: tasks, image: image, out: out, keyFile: key, baseURL: "http://model", leanURL: "http://node", modelHTTP: &http.Client{Transport: testTransport{model}}, nodeHTTP: &http.Client{Transport: contextAwareNode{node}}, lanes: 1, attempts: 1, maxTokens: 1024, maxTurns: 5, budget: 1, stallTimeout: time.Second, leanTimeout: 40 * time.Millisecond}
-			if err := runCommand(context.Background(), o); err != nil {
-				t.Fatal(err)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				if err := runCommand(context.Background(), o); err != nil {
+					t.Fatal(err)
+				}
+			})
 			if calls.Load() != 2 {
 				t.Fatalf("calls = %d", calls.Load())
 			}
@@ -106,22 +114,24 @@ func TestLeanTimeoutAppliesToElabAndPreservesParentCancellation(t *testing.T) {
 	node := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { <-req.Context().Done() })
 	r := &runState{opts: runOptions{leanURL: "http://node", nodeHTTP: &http.Client{Transport: contextAwareNode{node}}, leanTimeout: 25 * time.Millisecond}, checks: map[string]*checkWait{}}
 	g := &generator{run: r}
-	_, err := g.callElab(context.Background(), "theorem x : True := by sorry", "x")
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("elab error: %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err = r.check(ctx, "text", "x")
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("check error: %v", err)
-	}
-	ctx, done := (&runState{}).leanContext(context.Background())
-	defer done()
-	deadline, ok := ctx.Deadline()
-	if !ok || time.Until(deadline) < 29*time.Minute {
-		t.Fatalf("default deadline: %v", deadline)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		_, err := g.callElab(context.Background(), "theorem x : True := by sorry", "x")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("elab error: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = r.check(ctx, "text", "x")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("check error: %v", err)
+		}
+		ctx, done := (&runState{}).leanContext(context.Background())
+		defer done()
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) < 29*time.Minute {
+			t.Fatalf("default deadline: %v", deadline)
+		}
+	})
 }
 
 // Opt in to the real-time regression: AGENTOS_LONG_LEAN_TEST=1 go test -run TestRealTenMinuteLeanQueue -timeout 12m
@@ -188,15 +198,17 @@ func TestReviewWaitOutlivesWatchdogAndTimesOutRetryably(t *testing.T) {
 				leanTimeout = 40 * time.Millisecond
 			}
 			o := runOptions{tasks: tasks, image: image, out: out, keyFile: key, baseURL: "http://model", modelHTTP: &http.Client{Transport: contextAwareNode{model}}, checkMode: "review", reviewMaxTurns: 2, reviewMaxTokens: 256, lanes: 1, attempts: 1, maxTokens: 1024, maxTurns: 5, budget: 1, stallTimeout: 30 * time.Millisecond, leanTimeout: leanTimeout}
-			if err := runCommand(context.Background(), o); err != nil {
-				t.Fatal(err)
-			}
-			if m, _ := filepath.Glob(filepath.Join(out, "unchecked/task000/*/meta.json")); len(m) != 1 {
-				t.Fatalf("missing candidate: %v", m)
-			}
-			if timeout && reviewCount.Load() != 2 {
-				t.Fatalf("review calls = %d", reviewCount.Load())
-			}
+			synctest.Test(t, func(t *testing.T) {
+				if err := runCommand(context.Background(), o); err != nil {
+					t.Fatal(err)
+				}
+				if m, _ := filepath.Glob(filepath.Join(out, "unchecked/task000/*/meta.json")); len(m) != 1 {
+					t.Fatalf("missing candidate: %v", m)
+				}
+				if timeout && reviewCount.Load() != 2 {
+					t.Fatalf("review calls = %d", reviewCount.Load())
+				}
+			})
 		})
 	}
 }
@@ -225,18 +237,25 @@ func TestGenerateProbeTimeoutIsRetryable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tasks.Close()
-	r := &runState{opts: runOptions{out: out, leanURL: "http://node", nodeHTTP: &http.Client{Transport: contextAwareNode{node}}, leanTimeout: 20 * time.Millisecond}, checks: map[string]*checkWait{}, world: &World{files: map[string]string{}}}
+	r := &runState{opts: runOptions{project: *tauCetiSpec(t).Project, out: out, leanURL: "http://node", nodeHTTP: &http.Client{Transport: contextAwareNode{node}}, leanTimeout: 20 * time.Millisecond}, checks: map[string]*checkWait{}, world: &World{files: map[string]string{}}}
 	g := &generator{run: r, modules: map[string]bool{"TauCeti.Base": true}, names: map[string]bool{}, statements: map[string]bool{}, perItem: map[string]int{}, rejections: map[string]int{}, tasks: tasks}
-	ctx, watchdog := startLaneWatchdog(context.Background(), 15*time.Millisecond)
-	position := 0
-	got := g.submit(ctx, item, file, text, "foo", true, nil, "medium", &position)
-	if !strings.Contains(got, "tool error") || len(g.rejections) != 0 {
-		t.Fatalf("first result %q, rejections %v", got, g.rejections)
-	}
-	r.opts.leanTimeout = time.Second
-	got = g.submit(ctx, item, file, text, "foo", true, nil, "medium", &position)
-	fired := watchdog.stop()
-	if got != "accepted" || fired || checks.Load() != 7 {
-		t.Fatalf("result %q, checks %d, watchdog fired %v", got, checks.Load(), fired)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, watchdog := startLaneWatchdog(context.Background(), 15*time.Millisecond)
+		defer func() {
+			if watchdog.stop() {
+				t.Error("watchdog fired during the Lean probes")
+			}
+		}()
+		position := 0
+		got := g.submit(ctx, item, file, text, "foo", true, nil, "medium", &position)
+		if !strings.HasPrefix(got, "tool error: triviality probe failed; retry submit_problem: exact?: ") ||
+			!strings.HasSuffix(got, context.DeadlineExceeded.Error()) || checks.Load() != 1 || len(g.rejections) != 0 {
+			t.Fatalf("first result %q, checks %d, rejections %v", got, checks.Load(), g.rejections)
+		}
+		r.opts.leanTimeout = time.Second
+		got = g.submit(ctx, item, file, text, "foo", true, nil, "medium", &position)
+		if got != "accepted" || checks.Load() != 7 {
+			t.Fatalf("result %q, checks %d", got, checks.Load())
+		}
+	})
 }

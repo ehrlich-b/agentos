@@ -29,7 +29,7 @@ func (o runOptions) prices() tokenPrices {
 		if o.model == "gpt-6-luna" {
 			return tokenPrices{.10, .01, .50}
 		}
-		if o.model == "gpt-6.1-sol" {
+		if o.model == "gpt-6.1-sol" || o.model == defaultFidelityModel {
 			return tokenPrices{2, .10, 10}
 		}
 	}
@@ -42,13 +42,23 @@ func (o runOptions) prices() tokenPrices {
 		}
 		return tokenPrices{.07, .005, .22}
 	}
+	if o.provider == "meta" {
+		return tokenPrices{.07, .002, .35}
+	}
+	if o.provider == "subq" {
+		return tokenPrices{.10, .01, .50}
+	}
 	return tokenPrices{.15, .003, .60}
 }
 func (o runOptions) peak() bool {
-	return o.provider != "sail" && isDeepSeek(o.baseURL) && isPeak(time.Now())
+	return o.provider != "sail" && o.provider != "subq" && o.provider != "meta" && isDeepSeek(o.baseURL) && isPeak(time.Now())
 }
 func providerFlags(f *flag.FlagSet, o *runOptions) {
-	f.StringVar(&o.provider, "provider", "deepseek", "provider: deepseek, sail or openai-plan")
+	providers := "provider: deepseek, sail or openai-plan"
+	if f.Name() == "run" {
+		providers = "provider: deepseek, sail, openai-plan, subq or meta"
+	}
+	f.StringVar(&o.provider, "provider", "deepseek", providers)
 	f.StringVar(&o.planTransport, "plan-transport", "websocket", "plan transport: websocket or http")
 	f.StringVar(&o.sailTier, "sail-tier", "balanced", "Sail completion window: asap, balanced or flex")
 	f.StringVar(&o.price, "price", "", "USD per million tokens: uncached,cached,output")
@@ -96,6 +106,37 @@ func configureProviderDefaults(explicit map[string]bool, o *runOptions) error {
 		if !explicit["key-file"] {
 			o.keyFile = filepath.Join(home, ".config/agentos/sail.key")
 		}
+	case "meta":
+		home, _ := os.UserHomeDir()
+		if !explicit["base-url"] {
+			o.baseURL = "https://api.meta.ai/v1"
+		}
+		if !explicit["model"] {
+			o.model = "muse-ember-1.1"
+		}
+		if !explicit["key-file"] {
+			o.keyFile = filepath.Join(home, ".config/agentos/meta.key")
+		}
+		if !explicit["effort"] {
+			o.effort = "max"
+		}
+		if !explicit["review-effort"] {
+			o.reviewEffort = o.effort
+		}
+		if !explicit["max-rpm"] {
+			o.maxRPM = 140
+		}
+	case "subq":
+		home, _ := os.UserHomeDir()
+		if !explicit["base-url"] {
+			o.baseURL = "https://api.subq.ai/v1"
+		}
+		if !explicit["model"] {
+			o.model = "subq-savant-1.4"
+		}
+		if !explicit["key-file"] {
+			o.keyFile = filepath.Join(home, ".config/agentos/subq.key")
+		}
 	default:
 		return fmt.Errorf("unknown provider %q", o.provider)
 	}
@@ -118,21 +159,37 @@ func configureProviderDefaults(explicit map[string]bool, o *runOptions) error {
 		o.priceTable = tokenPrices{vals[0], vals[1], vals[2]}
 		o.priceSet = true
 	}
-	if o.provider == "openai-plan" && !o.priceSet && o.model != "gpt-6-luna" && o.model != "gpt-6.1-sol" {
+	if o.provider == "openai-plan" && !o.priceSet && o.model != "gpt-6-luna" && o.model != "gpt-6.1-sol" && o.model != defaultFidelityModel {
 		return fmt.Errorf("unknown openai-plan model %q requires --price", o.model)
 	}
-	if o.provider == "openai-plan" && !o.priceSet && o.reviewModel != "" && o.reviewModel != "gpt-6-luna" && o.reviewModel != "gpt-6.1-sol" {
+	if o.provider == "openai-plan" && !o.priceSet && o.reviewModel != "" && o.reviewModel != "gpt-6-luna" && o.reviewModel != "gpt-6.1-sol" && o.reviewModel != defaultFidelityModel {
 		return fmt.Errorf("unknown openai-plan review model %q requires --price", o.reviewModel)
 	}
 	return nil
 }
 
 func validReasoningEffort(provider, effort string) bool {
-	if effort == "" || effort == "low" || effort == "high" || effort == "max" {
+	if provider == "meta" {
+		return oneOf(effort, "minimal", "low", "medium", "high", "xhigh", "max")
+	}
+	if effort == "" {
+		return provider != "subq"
+	}
+	if effort == "low" || effort == "high" || effort == "max" {
 		return true
 	}
 	return provider == "openai-plan" && (effort == "medium" || effort == "xhigh")
 }
+func (o runOptions) setReasoningEffort(body map[string]any, effort string) {
+	if effort == "" {
+		return
+	}
+	body["reasoning_effort"] = effort
+	if o.provider != "meta" && !isDeepSeek(o.baseURL) {
+		body["chat_template_kwargs"] = map[string]any{"reasoning_effort": effort}
+	}
+}
+
 func (c *modelClient) configure(o runOptions) {
 	c.provider = o.provider
 	c.headers = o.headers
@@ -208,9 +265,12 @@ func addModelHeaders(req *http.Request, headers http.Header) {
 
 func readModelKey(o runOptions) (string, error) {
 	if o.keyFile == "none" {
+		if o.provider == "subq" {
+			return "", fmt.Errorf("empty API key")
+		}
 		return "", nil
 	}
-	requiresKey := o.provider == "sail" || isDeepSeek(o.baseURL)
+	requiresKey := o.provider == "sail" || o.provider == "subq" || o.provider == "meta" || isDeepSeek(o.baseURL)
 	var key string
 	if o.keyFile != "" {
 		data, err := os.ReadFile(o.keyFile)

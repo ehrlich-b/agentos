@@ -37,13 +37,21 @@ type candidateMeta struct {
 }
 
 func writeAtomic(name string, data []byte) error {
+	return writeAtomicMode(name, data, 0600)
+}
+
+func writeAtomicMode(name string, data []byte, mode os.FileMode) error {
+	return writeAtomicUsing(name, data, mode, os.Rename)
+}
+
+func writeAtomicUsing(name string, data []byte, mode os.FileMode, publish func(string, string) error) error {
 	f, err := os.CreateTemp(filepath.Dir(name), ".agentos-*")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if err = f.Chmod(0600); err == nil {
+	if err = f.Chmod(mode); err == nil {
 		_, err = f.Write(data)
 	}
 	if err == nil {
@@ -55,7 +63,7 @@ func writeAtomic(name string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, name)
+	return publish(tmp, name)
 }
 func (r *runState) saveCandidate(t task, file string, occ candidateOccurrence) error {
 	r.candidateMu.Lock()
@@ -113,7 +121,8 @@ func reviewRead(ctx context.Context, f *FS, call ToolCall) string {
 	if json.Unmarshal([]byte(call.Function.Arguments), &a) != nil {
 		return "invalid tool arguments"
 	}
-	p := resolve("/work/tauceti", a.Path)
+	dir := f.w.workingDirectory()
+	p := resolve(dir, a.Path)
 	if p != "/work" && !strings.HasPrefix(p, "/work/") {
 		return "path must be under /work"
 	}
@@ -145,7 +154,7 @@ func reviewRead(ctx context.Context, f *FS, call ToolCall) string {
 		}
 		var b reviewOutput
 		sh := NewShell(f)
-		sh.grepCommand(ctx, "rg", []string{"--", a.Pattern, p}, strings.NewReader(""), &b, &b, "/work/tauceti")
+		sh.grepCommand(ctx, "rg", []string{"--", a.Pattern, p}, strings.NewReader(""), &b, &b, dir)
 		out = b.String()
 		if b.truncated {
 			out += "\n[output truncated]"
@@ -201,12 +210,7 @@ func (r *runState) review(ctx context.Context, f *FS, t task, file string, lane,
 	priceOpts.model = model
 	for n := 1; n <= o.reviewMaxTurns; n++ {
 		body := map[string]any{"model": model, "messages": messages, "tools": reviewTools, "tool_choice": "auto", "stream": true, "stream_options": map[string]any{"include_usage": true}, "max_tokens": o.reviewMaxTokens, "temperature": 1.0, "top_p": 1.0}
-		if o.reviewEffort != "" {
-			body["reasoning_effort"] = o.reviewEffort
-			if !isDeepSeek(o.baseURL) {
-				body["chat_template_kwargs"] = map[string]any{"reasoning_effort": o.reviewEffort}
-			}
-		}
+		o.setReasoningEffort(body, o.reviewEffort)
 		r.laneState(lane, "waiting_model")
 		var comp completion
 		var admission admissionResult
@@ -220,14 +224,12 @@ func (r *runState) review(ctx context.Context, f *FS, t task, file string, lane,
 			comp, admission, cost, err = r.specModelRequest(ctx, body, &promptEstimate, priceOpts.prices(), peak, lane, t.ID, attempt, turn, n)
 			r.laneState(lane, "waiting_tool")
 		} else {
-			select {
-			case r.admission <- struct{}{}:
-			case <-ctx.Done():
-				return "", verdict, ctx.Err()
+			if err := r.acquireModelSlot(ctx, nil); err != nil {
+				return "", verdict, err
 			}
 			peak = o.peak()
 			if peak && !o.allowPeak {
-				<-r.admission
+				r.releaseModelSlot()
 				return "", verdict, fmt.Errorf("peak gate")
 			}
 			estimateBody := any(body)
@@ -237,7 +239,7 @@ func (r *runState) review(ctx context.Context, f *FS, t task, file string, lane,
 			raw, _ := json.Marshal(estimateBody)
 			estimate := priceOpts.prices().cost(Usage{PromptCacheMiss: int64(len(raw)), Completion: int64(o.reviewMaxTokens)}, peak)
 			if err := r.reserveModel(ctx, estimate); err != nil {
-				<-r.admission
+				r.releaseModelSlot()
 				if backend == nil && errors.Is(err, errRunBudget) {
 					err = fmt.Errorf("budget gate")
 				}
@@ -245,7 +247,7 @@ func (r *runState) review(ctx context.Context, f *FS, t task, file string, lane,
 			}
 			requestCtx := r.retryChargeContext(ctx, priceOpts.prices(), peak, estimate)
 			comp, admission, err = r.modelRequestTracked(r.observeHTTP(requestCtx, lane, t.ID, attempt, turn, n), body, &promptEstimate, func() bool { return o.boxRate == 0 || r.reserve(0) })
-			<-r.admission
+			r.releaseModelSlot()
 			r.laneState(lane, "waiting_tool")
 			cost = r.finishModelRequest(ctx, &comp, err, priceOpts.prices(), peak, estimate)
 		}
@@ -286,7 +288,7 @@ func (r *runState) review(ctx context.Context, f *FS, t task, file string, lane,
 				r.mu.Unlock()
 				r.drain()
 			}
-			entry["error"] = err.Error()
+			entry["error"] = modelJournalError(comp.HTTPStatus, err)
 			r.logAttempt(ctx, entry)
 			if backend != nil && ctx.Err() == nil && transientModelFailure(comp, err) && !errors.Is(err, errBackendBudget) && !errors.Is(err, errRunBudget) {
 				err = fmt.Errorf("%w: %v", errBackendUnavailable, err)

@@ -1,0 +1,4 @@
+# Case IDs with ordinary output or exit-code mismatches.
+find-missing
+shell-redirection-error
+xargs-compact-limit

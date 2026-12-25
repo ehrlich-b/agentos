@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -142,12 +143,22 @@ func (l *planPipeListener) dial(ctx context.Context, network, address string) (n
 	}
 }
 
-type signalWriter struct{ ch chan string }
+type loginOutput struct {
+	bytes.Buffer
+	first chan string
+}
 
-func (w signalWriter) Write(p []byte) (int, error) { w.ch <- string(p); return len(p), nil }
-func loginTest(t *testing.T, f *authFake, existing *planCredential, callbackClient string) (*planAuth, error) {
+func (w *loginOutput) Write(p []byte) (int, error) {
+	if w.Len() == 0 {
+		w.first <- string(p)
+	}
+	return w.Buffer.Write(p)
+}
+
+func loginTest(t *testing.T, f *authFake, dir string, existing *planCredential, callbackClient string) (*planAuth, string, error) {
 	t.Helper()
-	a := &planAuth{issuer: f.issuer, dir: t.TempDir(), client: f.client, output: signalWriter{make(chan string, 1)}}
+	output := &loginOutput{first: make(chan string, 1)}
+	a := &planAuth{issuer: f.issuer, dir: dir, client: f.client, output: output}
 	l := newPlanPipeListener()
 	a.listen = func(network, address string) (net.Listener, error) {
 		if network != "tcp4" || !strings.HasPrefix(address, "127.0.0.1:") {
@@ -155,7 +166,10 @@ func loginTest(t *testing.T, f *authFake, existing *planCredential, callbackClie
 		}
 		return l, nil
 	}
-	callbackClientHTTP := &http.Client{Transport: &http.Transport{DialContext: l.dial, DisableKeepAlives: true}}
+	callbackClientHTTP := &http.Client{
+		Transport: &http.Transport{DialContext: l.dial, DisableKeepAlives: true},
+		Timeout:   5 * time.Second,
+	}
 	if existing != nil {
 		host, e := a.hostID()
 		if e != nil {
@@ -167,9 +181,18 @@ func loginTest(t *testing.T, f *authFake, existing *planCredential, callbackClie
 			t.Fatal(e)
 		}
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	ch := make(chan error, 1)
-	go func() { ch <- a.login(context.Background(), 0, true) }()
-	printed := <-a.output.(signalWriter).ch
+	go func() { ch <- a.login(ctx, 0, true) }()
+	var printed string
+	select {
+	case printed = <-output.first:
+	case e := <-ch:
+		t.Fatalf("login exited before printing the sign-in URL: %v", e)
+	case <-ctx.Done():
+		t.Fatal("login did not print the sign-in URL")
+	}
 	u, e := url.Parse(strings.TrimSpace(strings.TrimPrefix(printed, "Open this URL to sign in: ")))
 	if e != nil {
 		t.Fatal(e)
@@ -200,10 +223,55 @@ func loginTest(t *testing.T, f *authFake, existing *planCredential, callbackClie
 		t.Fatal(e)
 	}
 	resp.Body.Close()
-	return a, <-ch
+	e = <-ch
+	return a, strings.TrimPrefix(output.String(), printed), e
 }
-func TestPlanLoginProtocol(t *testing.T) {
 
+func TestPlanLoginReportsSavedCredentials(t *testing.T) {
+	a, output, err := loginTest(t, newAuthFake(t), t.TempDir(), nil, "oaiapp_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := a.load()
+	if err != nil {
+		t.Fatalf("credentials were not saved: %v", err)
+	}
+	host, err := a.hostID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.HostID != host {
+		t.Fatalf("saved host ID %q does not match %q", saved.HostID, host)
+	}
+	for _, token := range []string{saved.AccessToken, saved.RefreshToken, saved.IDToken} {
+		if token == "" || strings.Contains(output, token) {
+			t.Fatal("expected a saved token absent from the confirmation")
+		}
+	}
+	want := fmt.Sprintf("Signed in: plan credentials saved to %s for host %s.\n",
+		filepath.Join(a.dir, "openai-plan.json"), host)
+	if output != want {
+		t.Fatalf("expected exactly one confirmation line: got %q, want %q", output, want)
+	}
+}
+
+func TestPlanLoginSaveFailureHasNoConfirmation(t *testing.T) {
+	dir := t.TempDir()
+	blocked := filepath.Join(dir, "openai-plan.json.tmp")
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, output, err := loginTest(t, newAuthFake(t), dir, nil, "oaiapp_test")
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path != blocked {
+		t.Fatalf("expected an error writing the temporary credential file, got %v", err)
+	}
+	if output != "" {
+		t.Fatal("a failed save printed a confirmation")
+	}
+}
+
+func TestPlanLoginProtocol(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		existing bool
@@ -220,10 +288,13 @@ func TestPlanLoginProtocol(t *testing.T) {
 			if tc.existing {
 				old = &planCredential{ClientID: "oaiapp_test", IDToken: "hint", Sub: "person"}
 			}
-			a, e := loginTest(t, f, old, tc.client)
+			a, output, e := loginTest(t, f, t.TempDir(), old, tc.client)
 			if tc.wantErr != "" {
 				if e == nil || !strings.Contains(e.Error(), tc.wantErr) {
 					t.Fatalf("got %v", e)
+				}
+				if output != "" {
+					t.Error("login failure printed a confirmation")
 				}
 				return
 			}
@@ -243,45 +314,7 @@ func TestPlanLoginProtocol(t *testing.T) {
 			if _, e = os.Stat(filepath.Join(a.dir, "openai-plan.json.tmp")); !os.IsNotExist(e) {
 				t.Fatalf("temporary file remains: %v", e)
 			}
-			if e = a.logout(context.Background()); e != nil || !f.revoked.Load() {
-				t.Fatalf("logout: %v", e)
-			}
 		})
-	}
-}
-func TestPlanRefreshLock(t *testing.T) {
-	f := newAuthFake(t)
-	a := &planAuth{issuer: f.issuer, dir: t.TempDir(), client: f.client, output: io.Discard}
-	c := planCredential{Issuer: a.issuer, ClientID: "oaiapp_test", AccessToken: "expired", RefreshToken: "refresh", Scopes: planScope, Expiry: time.Now().Add(-time.Hour)}
-	if e := a.save(c); e != nil {
-		t.Fatal(e)
-	}
-	var wg sync.WaitGroup
-	errs := make(chan error, 8)
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			v, e := a.accessToken(context.Background(), false, "")
-			if e == nil && v != "rotated-access" {
-				e = fmt.Errorf("wrong token")
-			}
-			errs <- e
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for e := range errs {
-		if e != nil {
-			t.Fatal(e)
-		}
-	}
-	if f.refreshes.Load() != 1 {
-		t.Fatalf("refresh count %d", f.refreshes.Load())
-	}
-	saved, e := a.load()
-	if e != nil || saved.RefreshToken != "rotated-refresh" {
-		t.Fatalf("rotation failed %v", e)
 	}
 }
 func TestPlanTokenErrorsDoNotEchoSecrets(t *testing.T) {

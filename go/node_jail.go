@@ -22,6 +22,7 @@ type leanJailConfig struct {
 	extra           []string
 	timeout         time.Duration
 	asBytes         uint64
+	niceAdjustment  int
 }
 
 func jailPath(path string) (string, error) {
@@ -46,6 +47,7 @@ func newLeanJailConfig(base, env, elan string, extra []string, timeout string) (
 	var c leanJailConfig
 	var err error
 	c.asBytes = defaultLeanASBytes
+	c.niceAdjustment = 10
 	if value := os.Getenv("AGENTOS_LEAN_AS_BYTES"); value != "" {
 		c.asBytes, err = strconv.ParseUint(value, 10, 64)
 		if err != nil {
@@ -80,17 +82,30 @@ func insidePath(parent, child string) bool {
 	return err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator))
 }
 
+func leanCommand(file string) []string {
+	if file == "" {
+		return []string{"lake", "env", "lean", "--version"}
+	}
+	return []string{"lake", "env", "lean", "-DwarningAsError=false", file}
+}
+
 func (c leanJailConfig) args(work, file string) ([]string, error) {
+	return c.commandArgs(work, file, false)
+}
+
+func (c leanJailConfig) commandArgs(work, file string, warm bool) ([]string, error) {
 	work, err := jailPath(work)
 	if err != nil {
 		return nil, fmt.Errorf("check directory: %w", err)
 	}
-	file, err = filepath.EvalSymlinks(file)
-	if err == nil {
-		file, err = filepath.Abs(file)
-	}
-	if err != nil || !insidePath(work, file) {
-		return nil, fmt.Errorf("check file must be inside check directory")
+	if file != "" {
+		file, err = filepath.EvalSymlinks(file)
+		if err == nil {
+			file, err = filepath.Abs(file)
+		}
+		if err != nil || !insidePath(work, file) {
+			return nil, fmt.Errorf("check file must be inside check directory")
+		}
 	}
 	for _, p := range append([]string{c.base, c.env, c.elan, "/usr", "/bin", "/lib", "/lib64", "/etc", "/dev", "/proc"}, c.extra...) {
 		if insidePath(p, work) || insidePath(work, p) {
@@ -104,22 +119,33 @@ func (c leanJailConfig) args(work, file string) ([]string, error) {
 	for _, p := range append([]string{c.base, c.env, c.elan}, c.extra...) {
 		a = append(a, "--ro-bind", p, p)
 	}
-	a = append(a, "--bind", work, work,
+	bind := "--bind"
+	if warm {
+		bind = "--ro-bind"
+	}
+	a = append(a, bind, work, work,
 		"--setenv", "HOME", "/tmp", "--setenv", "ELAN_HOME", c.elan,
 		"--setenv", "PATH", c.elan+"/bin:/usr/bin:/bin", "--setenv", "LEAN_NUM_THREADS", "2",
 		"--setenv", "LANG", "C.UTF-8")
-	script := fmt.Sprintf("source %s && cd %s && exec lake env lean -DwarningAsError=false %s", quoteJailShell(c.env), quoteJailShell(c.base), quoteJailShell(file))
+	argv := leanCommand(file)
+	if warm {
+		argv = []string{"lake", "env", "lean", "-DwarningAsError=false", "--run", file}
+	}
+	for i, arg := range argv {
+		argv[i] = quoteJailShell(arg)
+	}
+	script := fmt.Sprintf("source %s && cd %s && exec %s", quoteJailShell(c.env), quoteJailShell(c.base), strings.Join(argv, " "))
 	if c.asBytes != 0 {
 		a = append(a, "/usr/bin/prlimit", "--as="+strconv.FormatUint(c.asBytes, 10), "--")
 	}
-	return append(a, "/usr/bin/nice", "-n", "10", "/bin/bash", "-c", script), nil
+	return append(a, "/usr/bin/nice", "-n", strconv.Itoa(c.niceAdjustment), "/bin/bash", "-c", script), nil
 }
 
 func quoteJailShell(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 
 type leanOutput struct {
 	mu         sync.Mutex
-	buf        bytes.Buffer
+	stdout     bytes.Buffer
 	stderr     bytes.Buffer
 	limit      int
 	exceeded   bool
@@ -138,7 +164,7 @@ func (w *leanOutput) write(p []byte, stderr bool) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	n := len(p)
-	remaining := w.limit - w.buf.Len()
+	remaining := w.limit - w.stdout.Len() - w.stderr.Len()
 	if remaining < n {
 		if !w.exceeded && w.onExceeded != nil {
 			w.onExceeded()
@@ -149,9 +175,10 @@ func (w *leanOutput) write(p []byte, stderr bool) (int, error) {
 		}
 		p = p[:remaining]
 	}
-	_, _ = w.buf.Write(p)
 	if stderr {
 		_, _ = w.stderr.Write(p)
+	} else {
+		_, _ = w.stdout.Write(p)
 	}
 	return n, nil
 }

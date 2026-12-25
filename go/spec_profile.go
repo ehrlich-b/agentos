@@ -107,12 +107,14 @@ func (s *specRun) assemble(t task, o runOptions) (string, []any, string, int, in
 		prompt = specPromptTemplate
 		tools = []any{toolSpecs[0], specSubmit}
 		user = t.specUser
+	} else if t.generatesRows() {
+		t.Profile = ""
+		prompt, user = t.rowPrompt()
 	} else {
 		proofTask := t
 		proofTask.Profile, proofTask.Params = "", nil
 		proofTask.ID = t.sourceID()
-		raw, _ := json.Marshal(proofTask)
-		user = "Change only the proof in this declaration. Task: " + string(raw)
+		user = proofTask.proofUserMessage(o.contextEconomy.FrontLoadContext)
 
 		if o.searchTool || slices.Contains(profile.Tools, "lean_search") {
 			prompt += " For lemma search, place exact? or apply? at a goal in the assigned proof and call lean_search. It returns Lean suggestions in the file's current context; continue editing and use lean_check for acceptance."
@@ -147,6 +149,9 @@ func (s *specRun) assemble(t task, o runOptions) (string, []any, string, int, in
 	}
 	if template := s.profilePrompts[profileName]; template != "" {
 		prompt = template
+	}
+	if !t.isRead() && !t.generatesRows() && o.checkMode == "lean" && o.golf {
+		prompt += " After a successful check, make a short proof-golf pass; check any edited proof again before finish."
 	}
 	if s.preamble != "" {
 		prompt += "\n\n" + s.preamble
@@ -273,6 +278,9 @@ func (r *runState) verifySubmission(ctx context.Context, fs *FS, t task, candida
 			}
 		case "lean":
 			if ok, message := lean(); !ok {
+				if ctx.Err() != nil {
+					return result
+				}
 				feedback = message
 			}
 		case "review":
@@ -323,15 +331,41 @@ func (r *runState) acceptProvisional(t task, attempt, turn int, file, region, su
 	return "accepted"
 }
 
-func completeProofPacket(out, task string) bool {
-	dir := path.Join(out, "packets", task)
+func completeProofPacket(out, id string, tasks ...task) bool {
+	dir := path.Join(out, "packets", id)
 	meta, err := os.ReadFile(path.Join(dir, "meta.json"))
-	if err != nil || !json.Valid(meta) {
+	var packetMeta struct {
+		Verdict string `json:"verdict"`
+	}
+	if err != nil || json.Unmarshal(meta, &packetMeta) != nil || packetMeta.Verdict != "kernel_checked" {
 		return false
 	}
 	raw, err := os.ReadFile(path.Join(dir, "check.json"))
 	var check checkResult
-	return err == nil && json.Unmarshal(raw, &check) == nil && check.Accepted
+	if err != nil || json.Unmarshal(raw, &check) != nil || !check.Accepted {
+		return false
+	}
+	decl, err := os.ReadFile(path.Join(dir, "decl.lean"))
+	if err != nil || len(decl) == 0 {
+		return false
+	}
+	file, err := os.ReadFile(path.Join(dir, "file.lean"))
+	if err != nil || len(file) == 0 {
+		return false
+	}
+	if len(tasks) == 0 {
+		return true
+	}
+	t := tasks[0]
+	a, b, err := proofRegion(t.File, t.Decl)
+	if err != nil || string(file) != t.File[:a]+string(decl)+t.File[b:] {
+		return false
+	}
+	text, region, err := validateProof(t.File, string(file), t.Decl)
+	if err != nil || region != string(decl) {
+		return false
+	}
+	return check.SHA == digest(text+"\x00"+t.Decl)
 }
 
 func (t task) sourceID() string {

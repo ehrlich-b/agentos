@@ -26,17 +26,26 @@ func parseSed(script string) ([]sedOp, error) {
 			lo := 1
 			hi := int(^uint(0) >> 1)
 			if m[1] != "" {
-				lo, _ = strconv.Atoi(m[1])
+				var err error
+				lo, err = strconv.Atoi(m[1])
+				if err != nil || lo == 0 {
+					return nil, unsupportedf("line address %q", m[1])
+				}
 				hi = lo
 			}
 			if m[2] != "" {
-				hi, _ = strconv.Atoi(m[2])
+				var err error
+				hi, err = strconv.Atoi(m[2])
+				if err != nil {
+					return nil, unsupportedf("line address %q", m[2])
+				}
+				hi = max(lo, hi)
 			}
 			ops = append(ops, sedOp{lo: lo, hi: hi, kind: m[3][0]})
 			continue
 		}
 		if len(s) < 3 || s[0] != 's' {
-			return nil, fmt.Errorf("unsupported expression %q", s)
+			return nil, unsupportedf("expression %q", s)
 		}
 		delim := s[1]
 		var parts []string
@@ -63,14 +72,27 @@ func parseSed(script string) ([]sedOp, error) {
 		}
 		parts = append(parts, b.String())
 		if len(parts) != 3 {
-			return nil, fmt.Errorf("invalid substitution %q", s)
+			return nil, unsupportedf("substitution %q", s)
 		}
 		re, e := regexp.Compile(breToRE2(parts[0]))
 		if e != nil {
-			return nil, e
+			return nil, unsupportedf("regular expression %q: %v", parts[0], e)
 		}
 		if parts[2] != "" && parts[2] != "g" {
-			return nil, fmt.Errorf("unsupported substitution flags")
+			return nil, unsupportedf("substitution flags")
+		}
+		for i := 0; i < len(parts[1]); i++ {
+			if parts[1][i] != '\\' || i+1 == len(parts[1]) {
+				continue
+			}
+			i++
+			c := parts[1][i]
+			if c >= '1' && c <= '9' && int(c-'0') > re.NumSubexp() {
+				return nil, unsupportedf("invalid replacement backreference \\%c", c)
+			}
+			if strings.ContainsRune("LUEluxdo", rune(c)) {
+				return nil, unsupportedf("replacement escape \\%c", c)
+			}
 		}
 		ops = append(ops, sedOp{lo: 1, hi: int(^uint(0) >> 1), kind: 's', re: re, repl: parts[1], global: parts[2] == "g"})
 	}
@@ -97,6 +119,8 @@ func sedReplace(re *regexp.Regexp, line, repl string, global bool) string {
 					if idx+1 < len(m) && m[idx] >= 0 {
 						out.WriteString(line[m[idx]:m[idx+1]])
 					}
+				} else if decoded, ok := sedEscapes[c]; ok {
+					out.WriteByte(decoded)
 				} else {
 					out.WriteByte(c)
 				}
@@ -109,53 +133,68 @@ func sedReplace(re *regexp.Regexp, line, repl string, global bool) string {
 	out.WriteString(line[prev:])
 	return out.String()
 }
+
+var sedEscapes = map[byte]byte{'a': '\a', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v'}
+
+var sedOptions = commandOptions{
+	flags: "n", values: "e", attachedValues: "i",
+	long: map[string]string{"--quiet": "n", "--silent": "n", "--expression": "e", "--in-place": "i"},
+}
+
 func (s *Shell) sedCommand(args []string, in io.Reader, out, errout io.Writer, dir string) int {
-	quiet, inplace := false, false
-	var scripts, files []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch a {
-		case "-n":
-			quiet = true
-		case "-i":
-			inplace = true
-		case "-e":
-			i++
-			if i >= len(args) {
-				fmt.Fprintln(errout, "sed: missing expression")
-				return 1
-			}
-			scripts = append(scripts, args[i])
-		default:
-			if len(scripts) == 0 {
-				scripts = append(scripts, a)
-			} else {
-				files = append(files, a)
+	opts, files, err := sedOptions.parse(args)
+	if err != nil {
+		return commandError(errout, "sed", err, 1)
+	}
+	quiet, inplace := hasOption(opts, "n"), hasOption(opts, "i")
+	var scripts []string
+	for _, opt := range opts {
+		switch opt.name {
+		case "e":
+			scripts = append(scripts, opt.value)
+		case "i":
+			if opt.value != "" {
+				return commandError(errout, "sed", unsupportedf("in-place backup suffix %q", opt.value), 1)
 			}
 		}
+	}
+	if len(scripts) == 0 && len(files) != 0 {
+		scripts, files = files[:1], files[1:]
 	}
 	if len(scripts) == 0 {
 		fmt.Fprintln(errout, "sed: missing expression")
 		return 1
 	}
+	if refused := checkShellPaths(dir, files); refused != nil {
+		return commandError(errout, "sed", refused, refused.status)
+	}
 	var ops []sedOp
 	for _, script := range scripts {
 		o, e := parseSed(script)
 		if e != nil {
-			fmt.Fprintln(errout, "sed:", e)
-			return 1
+			return commandError(errout, "sed", e, 1)
 		}
 		ops = append(ops, o...)
+	}
+	if inplace && (len(files) == 0 || contains(files, "-")) {
+		return commandError(errout, "sed", unsupportedf("in-place editing of standard input"), 1)
 	}
 	if len(files) == 0 {
 		files = []string{"-"}
 	}
+	lineNo := 0
 	for _, file := range files {
+		if inplace {
+			lineNo = 0
+		}
 		var text string
 		if file == "-" {
-			b, e := io.ReadAll(io.LimitReader(in, 64<<20))
+			b, e := io.ReadAll(io.LimitReader(in, overlayCap+1))
 			if e != nil {
 				return 1
+			}
+			if len(b) > overlayCap {
+				return commandError(errout, "sed", unsupportedf("input beyond the buffer limit"), 1)
 			}
 			text = string(b)
 		} else {
@@ -167,13 +206,13 @@ func (s *Shell) sedCommand(args []string, in io.Reader, out, errout io.Writer, d
 			}
 		}
 		var result strings.Builder
-		for i, line := range strings.SplitAfter(text, "\n") {
-			if line == "" {
-				continue
-			}
+		for text != "" {
+			lineNo++
+			line, rest, newline := strings.Cut(text, "\n")
+			text = rest
 			deleted := false
 			for _, op := range ops {
-				if i+1 < op.lo || i+1 > op.hi {
+				if lineNo < op.lo || lineNo > op.hi {
 					continue
 				}
 				switch op.kind {
@@ -181,6 +220,9 @@ func (s *Shell) sedCommand(args []string, in io.Reader, out, errout io.Writer, d
 					deleted = true
 				case 'p':
 					result.WriteString(line)
+					if newline {
+						result.WriteByte('\n')
+					}
 				case 's':
 					line = sedReplace(op.re, line, op.repl, op.global)
 				}
@@ -190,13 +232,12 @@ func (s *Shell) sedCommand(args []string, in io.Reader, out, errout io.Writer, d
 			}
 			if !quiet && !deleted {
 				result.WriteString(line)
+				if newline {
+					result.WriteByte('\n')
+				}
 			}
 		}
 		if inplace {
-			if file == "-" {
-				fmt.Fprintln(errout, "sed: -i requires a file")
-				return 1
-			}
 			if e := s.fs.Write(resolve(dir, file), result.String()); e != nil {
 				fmt.Fprintln(errout, e)
 				return 1

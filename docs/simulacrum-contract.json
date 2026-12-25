@@ -1,0 +1,177 @@
+{
+  "version": 1,
+  "spec": "docs/SIMULACRUM.md",
+  "clauses": [
+    {
+      "id": "M1",
+      "requirement": "must",
+      "clause": "Match the reference system for modeled commands and tool calls. Given the same starting state and inputs, match observable stdout, stderr, exit status, tool results, and state changes. Set the reference environment and tool versions for conformance tests.",
+      "coverage": "partial",
+      "tests": [
+        {
+          "path": "go/search_gnu_test.go",
+          "name": "TestSimSearchGNUParity",
+          "asserts": "Matches recorded GNU stdout, stderr, and exit status for a fixed search fixture."
+        },
+        {
+          "path": "go/search_gnu_test.go",
+          "name": "TestSimSearchOverlayMetadata",
+          "asserts": "Find sees the updated metadata of virtual files written earlier in the command."
+        },
+        {
+          "path": "go/run_test.go",
+          "name": "TestShellLeanCheckUsesTaskValidationAndNode",
+          "asserts": "The shell and structured Lean tools return equivalent verdicts from the same fake node and reject a check for an unassigned path."
+        }
+      ],
+      "gap": "No shell-wide reference replay or parity test for every tool and state change."
+    },
+    {
+      "id": "M2",
+      "requirement": "must",
+      "clause": "Refuse unmodeled operations explicitly. Return a failure status or a structured tool error that identifies the unsupported command, option, syntax, or call. Mark incomplete results as incomplete when a limit is reached.",
+      "coverage": "partial",
+      "tests": [
+        {
+          "path": "go/shell_test.go",
+          "name": "TestShellIsolationAndPersistence",
+          "asserts": "An unknown command returns an error and a command-not-found diagnostic."
+        },
+        {
+          "path": "go/search_gnu_test.go",
+          "name": "TestSimSearchOptionTables",
+          "asserts": "Selected unsupported flags return nonzero status and the expected diagnostic."
+        },
+        {
+          "path": "go/hardening_test.go",
+          "name": "TestShellRejectsUnboundedLoopsAndRecursion",
+          "asserts": "Loops and function declarations return an explicit refusal."
+        },
+        {
+          "path": "go/shell_test.go",
+          "name": "TestFindScanLimitReportsPartialResultsAndHowToNarrow",
+          "asserts": "Find reports the traversal limit and exits nonzero after partial results."
+        },
+        {
+          "path": "go/shell_test.go",
+          "name": "TestGrepScanLimitReturnsPartialResults",
+          "asserts": "Grep exits nonzero and marks limited results as incomplete."
+        }
+      ],
+      "gap": "Coverage is limited to the tested commands, flags, and syntax. Some unsupported options still succeed."
+    },
+    {
+      "id": "M3",
+      "requirement": "must",
+      "clause": "Record every observable effect so the run can be verified from its run spec and evidence. Bind the resolved spec and inputs to the run. Keep a record of tool calls and outcomes, state changes, external tool effects, and verifier decisions sufficient to check how each result was produced. Verification can use recorded model responses as inputs.",
+      "coverage": "partial",
+      "tests": [
+        {
+          "path": "go/run_test.go",
+          "name": "TestRunMockEndToEnd",
+          "asserts": "Checks recorded model and tool messages, journal entries, and the accepted packet in a mocked run."
+        },
+        {
+          "path": "go/spec_test.go",
+          "name": "TestSpecCanaryReceiptAndYieldStop",
+          "asserts": "Checks reuse of the matching canary receipt and requires a fresh canary after the resolved spec changes."
+        },
+        {
+          "path": "go/spec_test.go",
+          "name": "TestTauCetiFlagParityGolden",
+          "asserts": "Matches per-task wire requests and accepted packet contents for equivalent flag and spec runs."
+        }
+      ],
+      "gap": "No end-to-end check that an independent verifier can account for every state change and external effect from the run spec and artifacts."
+    },
+    {
+      "id": "M4",
+      "requirement": "must",
+      "clause": "Run many concurrent sessions per core. Share immutable resources and keep the cost of creating a session proportional to its own state. Measure concurrency per core on a stated workload and report the workload and resource use with the result.",
+      "coverage": "partial",
+      "tests": [
+        {
+          "path": "go/density_test.go",
+          "name": "TestDensitySoak",
+          "asserts": "Requires 1,000 concurrent sessions to reach the fake-model barrier and finish before the fixture deadline. Runs when AGENTOS_DENSITY_IMAGE is set."
+        }
+      ],
+      "gap": "No default gate or stated minimum sessions per core under a representative workload."
+    },
+    {
+      "id": "N1",
+      "requirement": "must_not",
+      "clause": "Return silent wrong answers. Never drop an unsupported flag or pass off guessed, truncated, or incorrect output as success.",
+      "coverage": "partial",
+      "tests": [
+        {
+          "path": "go/search_gnu_test.go",
+          "name": "TestSimSearchGNUParity",
+          "asserts": "Fails on any stdout, stderr, or status difference in the recorded search cases, including wrong results with status 0."
+        },
+        {
+          "path": "go/search_gnu_test.go",
+          "name": "TestSimSearchOptionTables",
+          "asserts": "Fails if a covered unsupported option succeeds or returns the wrong diagnostic."
+        },
+        {
+          "path": "go/shell_test.go",
+          "name": "TestGrepScanLimitReturnsPartialResults",
+          "asserts": "Fails if partial grep output is reported as a completed search."
+        }
+      ],
+      "gap": "No comprehensive silent-error gate. Numeric sort is an example of a flag that is silently ignored."
+    },
+    {
+      "id": "N2",
+      "requirement": "must_not",
+      "clause": "Execute arbitrary binaries or grant implicit access to the host. Treat agent commands as input to the interpreter. Route any real execution or external I/O through an explicitly configured tool interface, such as a separate Lean verifier.",
+      "coverage": "partial",
+      "tests": [
+        {
+          "path": "go/hardening_test.go",
+          "name": "TestRedTeamHostCanaries",
+          "asserts": "Checks that the virtual shell cannot read planted host canaries or create a host file via covered commands."
+        },
+        {
+          "path": "go/shell_test.go",
+          "name": "TestShellIsolationAndPersistence",
+          "asserts": "Checks virtual identity, paths, and rejection of an unknown command."
+        },
+        {
+          "path": "go/run_test.go",
+          "name": "TestShellLeanCheckUsesTaskValidationAndNode",
+          "asserts": "Checks the declared Lean tool path and rejects a request for a different file before contacting the node."
+        }
+      ],
+      "gap": "No comprehensive test of all routes to host execution or external I/O. These fixtures do not establish a security boundary."
+    },
+    {
+      "id": "N3",
+      "requirement": "must_not",
+      "clause": "Let one session's writes affect the shared base or another session. Keep writable state scoped to the session.",
+      "coverage": "partial",
+      "tests": [
+        {
+          "path": "go/shell_test.go",
+          "name": "TestIndexedSearchOverlays",
+          "asserts": "Checks that a session sees its edits, deletions, and additions while a peer over the same world sees the original files."
+        },
+        {
+          "path": "go/world_test.go",
+          "name": "TestOverlaySizeAndDelta",
+          "asserts": "Checks that writes and deletions update the overlay accounting and the session delta."
+        }
+      ],
+      "gap": "Fixtures cover overlay state and indexed reads, with other state and tool effects outside their scope."
+    },
+    {
+      "id": "N4",
+      "requirement": "must_not",
+      "clause": "Depend on a guest kernel, a hypervisor, or a host syscall interface presented to the agent. The harness can use ordinary host OS services and run inside an outer sandbox.",
+      "coverage": "missing",
+      "tests": "missing",
+      "gap": "The process architecture supplies the boundary. No dedicated test asserts absence of a guest kernel, hypervisor, or exposed host syscalls."
+    }
+  ]
+}

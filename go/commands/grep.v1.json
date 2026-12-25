@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "command": "grep",
+  "adapter": "native_search",
+  "aliases": [
+    "egrep",
+    "fgrep"
+  ],
+  "positionals": [
+    {
+      "name": "pattern",
+      "type": "value",
+      "required": true,
+      "unless_options": [
+        "pattern"
+      ]
+    },
+    {
+      "name": "paths",
+      "type": "world_path",
+      "repeat": true
+    }
+  ],
+  "options": {
+    "pattern": {"flags": ["-e", "--regexp"], "type": "string"},
+    "line_number": {"flags": ["-n", "--line-number"], "type": "boolean"},
+    "ignore_case": {"flags": ["-i", "--ignore-case"], "type": "boolean"},
+    "fixed_strings": {"flags": ["-F", "--fixed-strings"], "type": "boolean"},
+    "extended_regexp": {"flags": ["-E", "--extended-regexp"], "type": "boolean"},
+    "word_regexp": {"flags": ["-w", "--word-regexp"], "type": "boolean"},
+    "invert_match": {"flags": ["-v", "--invert-match"], "type": "boolean"},
+    "quiet": {"flags": ["-q", "--quiet", "--silent"], "type": "boolean"},
+    "files_with_matches": {"flags": ["-l", "--files-with-matches"], "type": "boolean"},
+    "files_without_match": {"flags": ["-L", "--files-without-match"], "type": "boolean"},
+    "count": {"flags": ["-c", "--count"], "type": "boolean"},
+    "recursive": {"flags": ["-r", "-R", "--recursive", "--dereference-recursive"], "type": "boolean"},
+    "with_filename": {"flags": ["-H", "--with-filename"], "type": "boolean"},
+    "no_filename": {"flags": ["-h", "--no-filename"], "type": "boolean"},
+    "only_matching": {"flags": ["-o", "--only-matching"], "type": "boolean"},
+    "no_messages": {"flags": ["-s", "--no-messages"], "type": "boolean"},
+    "include": {"flags": ["--include"], "type": "glob"},
+    "glob": {"flags": ["-g", "--glob"], "type": "glob"},
+    "exclude": {"flags": ["--exclude"], "type": "glob"},
+    "basic_regexp": {"flags": ["-G", "--basic-regexp"], "type": "boolean"},
+    "line_regexp": {"flags": ["-x", "--line-regexp"], "type": "boolean"},
+    "after_context": {"flags": ["-A", "--after-context"], "type": "nonnegative-integer"},
+    "before_context": {"flags": ["-B", "--before-context"], "type": "nonnegative-integer"},
+    "context": {"flags": ["-C", "--context"], "type": "nonnegative-integer"},
+    "max_count": {"flags": ["-m", "--max-count"], "type": "nonnegative-integer"}
+  }
+}

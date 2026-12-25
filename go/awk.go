@@ -114,15 +114,23 @@ func awkValue(expr string, fields []string, line string, nr int) (string, error)
 	}
 	return fmt.Sprint(v), nil
 }
+
+var awkOptions = commandOptions{values: "F", long: map[string]string{"--field-separator": "F"}}
+
 func (s *Shell) awkCommand(args []string, in io.Reader, out, errout io.Writer, dir string) int {
-	fail := func(e any) int { fmt.Fprintf(errout, "awk: unsupported or invalid program: %v\n", e); return 1 }
+	fail := func(e any) int { return commandError(errout, "awk", unsupportedf("or invalid program: %v", e), 1) }
+	options, args, err := awkOptions.parse(args)
+	if err != nil {
+		return commandError(errout, "awk", err, 1)
+	}
 	sep := ""
-	if len(args) > 0 && strings.HasPrefix(args[0], "-F") {
-		sep = strings.TrimPrefix(args[0], "-F")
-		args = args[1:]
-		if sep == "" && len(args) > 0 {
-			sep = args[0]
-			args = args[1:]
+	for _, option := range options {
+		sep = option.value
+		if len(sep) != 1 || strings.ContainsAny(sep, "\\") {
+			return commandError(errout, "awk", unsupportedf("field separator %q", sep), 1)
+		}
+		if sep == " " {
+			sep = ""
 		}
 	}
 	if len(args) == 0 {
@@ -130,6 +138,9 @@ func (s *Shell) awkCommand(args []string, in io.Reader, out, errout io.Writer, d
 	}
 	program := strings.TrimSpace(args[0])
 	args = args[1:]
+	if refused := checkShellPaths(dir, args); refused != nil {
+		return commandError(errout, "awk", refused, refused.status)
+	}
 	match := awkRule.FindStringSubmatch(program)
 	if match == nil {
 		return fail(program)
@@ -147,19 +158,6 @@ func (s *Shell) awkCommand(args []string, in io.Reader, out, errout io.Writer, d
 			return fail(e)
 		}
 		pattern = ""
-	}
-	var readers []io.Reader
-	if len(args) == 0 {
-		readers = append(readers, in)
-	} else {
-		for _, p := range args {
-			v, ok := s.fs.Read(resolve(dir, p))
-			if !ok {
-				fmt.Fprintf(errout, "awk: %s: No such file\n", path.Clean(p))
-				return 1
-			}
-			readers = append(readers, strings.NewReader(v))
-		}
 	}
 	nr := 0
 	var fields []string
@@ -179,6 +177,25 @@ func (s *Shell) awkCommand(args []string, in io.Reader, out, errout io.Writer, d
 		}
 		fmt.Fprintln(out, strings.Join(vals, " "))
 		return nil
+	}
+	if pattern == "BEGIN" {
+		if e := printLine(); e != nil {
+			return fail(e)
+		}
+		return 0
+	}
+	var readers []io.Reader
+	if len(args) == 0 {
+		readers = append(readers, in)
+	} else {
+		for _, p := range args {
+			v, ok := s.fs.Read(resolve(dir, p))
+			if !ok {
+				fmt.Fprintf(errout, "awk: %s: No such file\n", path.Clean(p))
+				return 1
+			}
+			readers = append(readers, strings.NewReader(v))
+		}
 	}
 	for _, reader := range readers {
 		sc := bufio.NewScanner(reader)

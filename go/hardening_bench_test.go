@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"strings"
 	"testing"
@@ -23,7 +24,7 @@ func BenchmarkShellCat20K(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := s.Run(context.Background(), "cat dir000/f00000.lean"); err != nil {
+		if _, err := s.runForTool(context.Background(), "cat dir000/f00000.lean"); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -34,7 +35,7 @@ func BenchmarkSearchLiteralFixture(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = s.Run(context.Background(), "rg -F absent .")
+		_, _ = s.runForTool(context.Background(), "rg -F absent .")
 	}
 }
 func BenchmarkEdit20K(b *testing.B) {
@@ -60,12 +61,42 @@ func BenchmarkEdit20K(b *testing.B) {
 }
 
 var benchmarkFS *FS
+var benchmarkCheckpoint *WorldCheckpoint
+var benchmarkImage = flag.String("world-image", "", "world archive for BenchmarkWorldFork")
 
 func BenchmarkWorldFork(b *testing.B) {
-	w := benchmarkWorld(1000, 100)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		benchmarkFS = NewFS(w)
+	var w *World
+	if *benchmarkImage == "" {
+		w = benchmarkWorld(1000, 100)
+	} else {
+		var err error
+		w, err = LoadWorld(*benchmarkImage)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.Logf("base image: %d files, %d bytes", len(w.files), w.bytes)
+	for _, entries := range []int{0, 128} {
+		f := NewFS(w)
+		const size = 4096
+		data := strings.Repeat("x", size)
+		for i := 0; i < entries; i++ {
+			if err := f.Write(fmt.Sprintf("/tmp/entry-%d", i), data); err != nil {
+				b.Fatal(err)
+			}
+		}
+		checkpoint := f.Checkpoint()
+		b.Run(fmt.Sprintf("Checkpoint/%d", entries), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchmarkCheckpoint = f.Checkpoint()
+			}
+		})
+		b.Run(fmt.Sprintf("Fork/%d", entries), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchmarkFS = checkpoint.Fork()
+			}
+		})
 	}
 }

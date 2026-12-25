@@ -9,14 +9,225 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func generateTestInputs(t *testing.T, rows string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	if err := os.MkdirAll(filepath.Join(src, "TauCeti"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "TauCeti", "Base.lean"), []byte("module\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	image := filepath.Join(dir, "image.tar.gz")
+	if err := buildImage(image, []string{"tauceti=" + src, "mathlib=" + src}); err != nil {
+		t.Fatal(err)
+	}
+	items := filepath.Join(dir, "items.jsonl")
+	if err := os.WriteFile(items, []byte(rows), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return items, image
+}
+
+func TestGenerateControls(t *testing.T) {
+	var rows strings.Builder
+	for i := range 3 {
+		fmt.Fprintf(&rows, "{\"id\":\"item%d\",\"file\":\"Roadmap.lean\",\"line_start\":1}\n", i)
+	}
+	items, image := generateTestInputs(t, rows.String())
+	options := func(t *testing.T) runOptions {
+		spec := tauCetiSpec(t)
+		return runOptions{project: *spec.Project, worldCWD: spec.World.CWD, tasks: items, image: image, out: t.TempDir(), model: "fixture", baseURL: "http://model", nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}, lanes: 3, maxTokens: 1024, maxTurns: 1, budget: 1}
+	}
+	model := newFakeAPI([]fakeRule{{Tool: "bash", Arguments: json.RawMessage(`{"command":"pwd"}`)}}, fakeChaos{})
+	model.vllm = true
+	t.Run("inflight", func(t *testing.T) {
+		o := options(t)
+		o.maxInflight = 1
+		synctest.Test(t, func(t *testing.T) {
+			var requests atomic.Int32
+			started, release := make(chan struct{}), make(chan struct{})
+			o.modelHTTP = &http.Client{Transport: testTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				model.ServeHTTP(w, r)
+			})}}
+			done := make(chan error, 1)
+			go func() { done <- generateCommand(context.Background(), o) }()
+			<-started
+			synctest.Wait()
+			inflight := requests.Load()
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if inflight != 1 || requests.Load() != 3 {
+				t.Fatalf("requests before release=%d, total=%d", inflight, requests.Load())
+			}
+		})
+	})
+	for _, outcome := range []string{"stall", "attempt_timeout"} {
+		t.Run(outcome, func(t *testing.T) {
+			o := options(t)
+			o.maxTurns = 10
+			o.stallTimeout = time.Second
+			modelHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				<-r.Context().Done()
+			})
+			if outcome == "attempt_timeout" {
+				o.attemptTimeout = 250 * time.Millisecond
+				modelHandler = func(w http.ResponseWriter, r *http.Request) {
+					time.Sleep(100 * time.Millisecond)
+					model.ServeHTTP(w, r)
+				}
+			}
+			o.modelHTTP = &http.Client{Transport: testTransport{modelHandler}}
+			synctest.Test(t, func(t *testing.T) {
+				if err := generateCommand(context.Background(), o); err != nil {
+					t.Fatal(err)
+				}
+			})
+			report, err := readReport(o.out)
+			if err != nil || report.Failures[outcome] != 3 {
+				t.Fatalf("failures=%v err=%v", report.Failures, err)
+			}
+			if outcome == "attempt_timeout" && report.Reconciliation.Requests <= 3 {
+				t.Fatalf("attempts never made progress before timeout: %+v", report.Reconciliation)
+			}
+		})
+	}
+	t.Run("drain", func(t *testing.T) {
+		o := options(t)
+		o.lanes = 1
+		o.drainFile = filepath.Join(o.out, "drain")
+		var requests atomic.Int32
+		o.modelHTTP = &http.Client{Transport: testTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) == 1 {
+				if err := os.WriteFile(o.drainFile, nil, 0600); err != nil {
+					t.Error(err)
+				}
+			}
+			model.ServeHTTP(w, r)
+		})}}
+		if err := generateCommand(context.Background(), o); err != nil {
+			t.Fatal(err)
+		}
+		report, err := readReport(o.out)
+		if err != nil || report.StopReason != "drain" || report.Failures["turn_limit"] != 1 || requests.Load() != 1 {
+			t.Fatalf("stop=%s failures=%v requests=%d err=%v", report.StopReason, report.Failures, requests.Load(), err)
+		}
+		// Resume with the same marker in place. Even the pending items must wait.
+		o.resume = o.out
+		if err := generateCommand(context.Background(), o); err != nil || requests.Load() != 1 {
+			t.Fatalf("preexisting drain marker: requests=%d err=%v", requests.Load(), err)
+		}
+		o.drainFile = ""
+		if err := generateCommand(context.Background(), o); err != nil || requests.Load() != 3 {
+			t.Fatalf("resume without drain: requests=%d err=%v", requests.Load(), err)
+		}
+	})
+}
+
+const tauCetiSpecFile = "testdata/tauceti-run-spec.json"
+
+func tauCetiSpec(t *testing.T) RunSpec {
+	t.Helper()
+	s, err := loadRunSpec(tauCetiSpecFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func runTauCetiGeneration(t *testing.T, o runOptions) error {
+	t.Helper()
+	s := tauCetiSpec(t)
+	o.project, o.worldCWD = *s.Project, s.World.CWD
+	return generateCommand(context.Background(), o)
+}
+
+func TestGenerateSecondProjectRunSpec(t *testing.T) {
+	fixture := "testdata/fixture-project"
+	dir := t.TempDir()
+	image := filepath.Join(dir, "image.tar.gz")
+	if err := buildImage(image, []string{"workspace=" + filepath.Join(fixture, "world")}); err != nil {
+		t.Fatal(err)
+	}
+	const decl = "northstarFixture"
+	const output = "Northstar/Algebra/" + decl + ".lean"
+	const candidate = "../library/Northstar/Algebra/problem.lean"
+	const problem = "module\npublic import Northstar.Base\n/-- northstar-algebra notes/Algebra/Guide.md:1 -/\ntheorem " + decl + " (n : Nat) : northstarStep n > n := sorry\n"
+	rules := []fakeRule{
+		{Turn: 1, Tool: "bash", Arguments: json.RawMessage(fmt.Sprintf(`{"command":%q}`, "cat welcome.txt && cat > "+candidate+" <<'EOF'\n"+problem+"EOF"))},
+		{Turn: 2, Tool: "lean_elab", Arguments: json.RawMessage(`{"path":"` + candidate + `","decl":"` + decl + `"}`)},
+		{Turn: 3, Tool: "submit_problem", Arguments: json.RawMessage(`{"path":"` + candidate + `","decl":"` + decl + `"}`)},
+		{Turn: 4, Tool: "finish", Arguments: json.RawMessage(`{"summary":"done"}`)},
+	}
+	api := newFakeAPI(rules, fakeChaos{})
+	api.vllm = true
+	model := httptest.NewServer(api)
+	defer model.Close()
+	var elabs, checks atomic.Int32
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req checkRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Decl != decl || !strings.Contains(req.Text, "public import Northstar.Base\n") {
+			t.Errorf("unexpected node request: %+v, %v", req, err)
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Path {
+		case "/elab":
+			elabs.Add(1)
+			_ = json.NewEncoder(w).Encode(elabResult{Outcome: "sorry_only"})
+		case "/check":
+			checks.Add(1)
+			_ = json.NewEncoder(w).Encode(checkResult{Outcome: "error", ErrorCount: 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer node.Close()
+	secret := filepath.Join(dir, "node.secret")
+	if err := os.WriteFile(secret, bytes.Repeat([]byte("x"), 32), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "out")
+	args := []string{"--spec", filepath.Join(fixture, "run-spec.json"), "--image", image,
+		"--items", filepath.Join(fixture, "roadmap.jsonl"), "--out", out, "--no-sandbox",
+		"--base-url", model.URL, "--lean-url", node.URL, "--node-secret-file", secret,
+		"--budget-usd", "1", "--max-turns", "4", "--allow-peak"}
+	if err := parseGenerate(args); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(out, "tasks-gen.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var generated task
+	if err := json.Unmarshal(raw, &generated); err != nil || generated.Project != "northstar@fixture-v1" || generated.Path != output || generated.File != problem {
+		t.Fatalf("generated task: %s, %v", raw, err)
+	}
+	if elabs.Load() != 2 || checks.Load() != 6 {
+		t.Fatalf("node calls: %d elaborations, %d proof checks", elabs.Load(), checks.Load())
+	}
+	if got, err := os.ReadFile(filepath.Join(out, "problems", "northstar-algebra", output)); err != nil || string(got) != problem {
+		t.Fatalf("generated file: %q, %v", got, err)
+	}
+}
 
 func TestGenerateModelOutage(t *testing.T) {
 	dir := t.TempDir()
@@ -48,7 +259,7 @@ func TestGenerateModelOutage(t *testing.T) {
 		return dial(ctx, network, address)
 	}
 	o := runOptions{tasks: items, image: image, out: filepath.Join(dir, "recovered"), model: "mock", baseURL: "http://vllm/v1", modelHTTP: client, nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}, lanes: 1, maxTokens: 1024, maxTurns: 1, budget: 1, modelRetryMax: 30 * time.Second}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	status, err := os.ReadFile(filepath.Join(o.out, "status.json"))
@@ -64,7 +275,7 @@ func TestGenerateModelOutage(t *testing.T) {
 	tr.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, syscall.ECONNREFUSED }
 	o.out = filepath.Join(dir, "exhausted")
 	o.modelRetryMax = 20 * time.Millisecond
-	if err := generateCommand(context.Background(), o); !errors.Is(err, errModelRetryExhausted) {
+	if err := runTauCetiGeneration(t, o); !errors.Is(err, errModelRetryExhausted) {
 		t.Fatalf("expected outage error, got %v", err)
 	}
 	status, err = os.ReadFile(filepath.Join(o.out, "status.json"))
@@ -92,7 +303,7 @@ func TestGenerateModelOutage(t *testing.T) {
 	o.out = filepath.Join(dir, "concurrent")
 	o.lanes = 2
 	o.modelRetryMax = 100 * time.Millisecond
-	if err := generateCommand(context.Background(), o); !errors.Is(err, errModelRetryExhausted) {
+	if err := runTauCetiGeneration(t, o); !errors.Is(err, errModelRetryExhausted) {
 		t.Fatalf("concurrent outage: %v", err)
 	}
 	status, err = os.ReadFile(filepath.Join(o.out, "status.json"))
@@ -134,8 +345,9 @@ func TestGeneratePreflightRejectsBadWorld(t *testing.T) {
 		t.Fatal(err)
 	}
 	api := newFakeAPI(nil, fakeChaos{})
-	for _, tc := range []struct{ image, want string }{{filepath.Join(dir, "missing"), "load world image"}, {broken, "load world image"}, {empty, "no Tau Ceti Lean source"}, {valid, "no Mathlib Lean source"}} {
+	for _, tc := range []struct{ image, want string }{{filepath.Join(dir, "missing"), "load world image"}, {broken, "load world image"}, {empty, "no Lean source under /work/tauceti"}, {valid, "no Lean source under /work/mathlib"}} {
 		o := runOptions{tasks: items, image: tc.image, out: filepath.Join(dir, "out"), lanes: 1, maxTurns: 1, maxTokens: 1, budget: 1, modelHTTP: &http.Client{Transport: testTransport{api}}}
+		o.project = *tauCetiSpec(t).Project
 		if err := generateCommand(context.Background(), o); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("image %s: %v", tc.image, err)
 		}
@@ -149,6 +361,21 @@ func TestGeneratePreflightRejectsBadWorld(t *testing.T) {
 }
 
 func TestGenerateFakeLane(t *testing.T) {
+	o, _ := testGenerateFakeLane(t)
+	o.project, o.worldCWD = *tauCetiSpec(t).Project, tauCetiSpec(t).World.CWD
+	o.out = filepath.Join(filepath.Dir(o.out), "budget")
+	o.budget = 0.00000001
+	if err := generateCommand(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := os.ReadFile(filepath.Join(o.out, "journal.jsonl"))
+	if err != nil || !strings.Contains(string(journal), `"event":"budget_gate"`) {
+		t.Fatalf("budget journal: %s %v", journal, err)
+	}
+}
+
+func testGenerateFakeLane(t *testing.T) (runOptions, int64) {
+	t.Helper()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src")
 	if err := os.MkdirAll(filepath.Join(src, "TauCeti"), 0755); err != nil {
@@ -220,7 +447,7 @@ func TestGenerateFakeLane(t *testing.T) {
 	})
 	out := filepath.Join(dir, "out")
 	o := runOptions{tasks: items, image: image, out: out, model: "mock", leanURL: "http://node", baseURL: "http://model", modelHTTP: &http.Client{Transport: testTransport{model}}, nodeHTTP: &http.Client{Transport: testTransport{node}}, lanes: 1, maxTokens: 1024, maxTurns: 30, budget: 1}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(out, "tasks-gen.jsonl"))
@@ -239,15 +466,7 @@ func TestGenerateFakeLane(t *testing.T) {
 			t.Fatalf("missing %s: %s", want, status)
 		}
 	}
-	o.out = filepath.Join(dir, "budget")
-	o.budget = 0.00000001
-	if err := generateCommand(context.Background(), o); err != nil {
-		t.Fatal(err)
-	}
-	journal, err := os.ReadFile(filepath.Join(o.out, "journal.jsonl"))
-	if err != nil || !strings.Contains(string(journal), `"event":"budget_gate"`) {
-		t.Fatal(fmt.Sprintf("budget journal: %s %v", journal, err))
-	}
+	return o, model.snapshot().Requests
 }
 
 func TestGenerateRoadmapNode(t *testing.T) {
@@ -334,7 +553,7 @@ func TestGenerateRoadmapNode(t *testing.T) {
 	})
 	out := filepath.Join(dir, "out")
 	o := runOptions{tasks: items, image: image, out: out, model: "mock", leanURL: "http://node", keyFile: key, baseURL: "http://model", modelHTTP: &http.Client{Transport: testTransport{model}}, nodeHTTP: &http.Client{Transport: testTransport{server}}, lanes: 1, maxTokens: 1024, maxTurns: 30, budget: 1, allowPeak: true}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(out, "tasks-gen.jsonl"))
@@ -377,7 +596,7 @@ func TestGenerateRoadmapNode(t *testing.T) {
 	// A budget stop must report all unfinished sketches instead of silently dropping them.
 	o.out = filepath.Join(dir, "budget")
 	o.budget = 0.00000001
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	journal, err = os.ReadFile(filepath.Join(o.out, "journal.jsonl"))
@@ -491,7 +710,7 @@ func TestGenerateSubmissionQuality(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer tasks.Close()
-			run := &runState{opts: runOptions{out: out, leanURL: "http://node", nodeHTTP: &http.Client{Transport: testTransport{node}}}, checks: map[string]*checkWait{}, world: &World{files: map[string]string{}}}
+			run := &runState{opts: runOptions{project: *tauCetiSpec(t).Project, out: out, leanURL: "http://node", nodeHTTP: &http.Client{Transport: testTransport{node}}}, checks: map[string]*checkWait{}, world: &World{files: map[string]string{}}}
 			g := &generator{run: run, modules: map[string]bool{"TauCeti.Base": true}, names: map[string]bool{}, statements: map[string]bool{}, perItem: map[string]int{}, rejections: map[string]int{}, tasks: tasks}
 			position := 0
 			got := g.submit(context.Background(), item, p, text, "foo", true, nil, "medium", &position)
@@ -506,6 +725,7 @@ func TestGenerateSubmissionQuality(t *testing.T) {
 }
 
 func TestRoadmapAreaInference(t *testing.T) {
+	project := tauCetiSpec(t).Project
 	text := "namespace TauCeti.Algebra\ntheorem foo : True := sorry\n"
 	for _, tc := range []struct {
 		item roadmapItem
@@ -515,7 +735,7 @@ func TestRoadmapAreaInference(t *testing.T) {
 		{roadmapItem{File: "Roadmap.lean"}, "roadmap area unavailable"},
 		{roadmapItem{File: "TauCetiRoadmap/Algebra/README.md", LeanHome: "TauCeti/Analysis/Fixture.lean"}, "path outside roadmap lean_home"},
 	} {
-		err := validateArea(text, "foo", "/work/tauceti/TauCeti/Algebra/foo.lean", tc.item)
+		err := project.validateArea(text, "foo", "/work/tauceti/TauCeti/Algebra/foo.lean", tc.item)
 		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
 			t.Fatalf("item %+v: %v", tc.item, err)
 		}
@@ -569,7 +789,7 @@ func TestGenerateRejectsNormalizedDuplicates(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tasks.Close()
-	run := &runState{opts: runOptions{out: out, leanURL: "http://node", nodeHTTP: &http.Client{Transport: testTransport{node}}}, checks: map[string]*checkWait{}, world: &World{files: map[string]string{}}}
+	run := &runState{opts: runOptions{project: *tauCetiSpec(t).Project, out: out, leanURL: "http://node", nodeHTTP: &http.Client{Transport: testTransport{node}}}, checks: map[string]*checkWait{}, world: &World{files: map[string]string{}}}
 	g := &generator{run: run, modules: map[string]bool{"TauCeti.Base": true}, names: map[string]bool{}, statements: map[string]bool{}, perItem: map[string]int{}, rejections: map[string]int{}, tasks: tasks}
 	item := roadmapItem{ID: "n", Node: &roadmapNode{LeanHome: "TauCeti/Algebra/Fixture.lean", RoadmapRefs: []string{"ref"}}}
 	mk := func(name, signature string) string {
@@ -592,35 +812,37 @@ func TestGenerateRejectsNormalizedDuplicates(t *testing.T) {
 }
 
 func TestTargetModulePrecedence(t *testing.T) {
+	project := tauCetiSpec(t).Project
 	input := filepath.Join(t.TempDir(), "nodes.jsonl")
 	if err := os.WriteFile(input, []byte(`{"id":"n","status":"open","target_module":"TauCeti.Algebra.New","problems":[]}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	items, err := readItems(input)
+	items, err := project.readItems(input, false)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("read target-module-only node: %v", err)
 	}
 	item := items[0]
 	item.Node.LeanHome = "TauCeti/Old/Fixture.lean"
-	if got := allowedHome(item); got != "TauCeti/Algebra" {
+	if got := project.allowedHome(item); got != "TauCeti/Algebra" {
 		t.Fatal(got)
 	}
-	if got := areaInstructions(item); !strings.Contains(got, "/work/tauceti/TauCeti/Algebra/New.lean") || !strings.Contains(got, "sibling files") {
+	if got := project.areaInstructions(item); !strings.Contains(got, "/work/tauceti/TauCeti/Algebra/New.lean") || !strings.Contains(got, "sibling files") {
 		t.Fatal(got)
 	}
 	text := "namespace TauCeti.Algebra.New\ntheorem foo : P := sorry\n"
-	if err := validateArea(text, "foo", "/work/tauceti/TauCeti/Algebra/New.lean", item); err != nil {
+	if err := project.validateArea(text, "foo", "/work/tauceti/TauCeti/Algebra/New.lean", item); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateArea(text, "foo", "/work/tauceti/TauCeti/Old/foo.lean", item); err == nil {
+	if err := project.validateArea(text, "foo", "/work/tauceti/TauCeti/Old/foo.lean", item); err == nil {
 		t.Fatal("accepted old home")
 	}
 }
 
 func TestRoadmapFileAreaAndNamespaces(t *testing.T) {
+	project := tauCetiSpec(t).Project
 	item := roadmapItem{Node: &roadmapNode{LeanHome: "TauCeti/Algebra/Jordan/Annihilator.lean"}}
 	const dir = "/work/tauceti/TauCeti/Algebra/Jordan/"
-	if got := allowedHome(item); got != "TauCeti/Algebra/Jordan" {
+	if got := project.allowedHome(item); got != "TauCeti/Algebra/Jordan" {
 		t.Fatalf("allowed directory = %q", got)
 	}
 	for _, tc := range []struct {
@@ -639,14 +861,14 @@ func TestRoadmapFileAreaAndNamespaces(t *testing.T) {
 		{"root qualified declaration", dir + "Sibling.lean", "theorem _root_.foo : P := sorry\n", "_root_.foo", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateArea(tc.text, tc.decl, tc.file, item)
+			err := project.validateArea(tc.text, tc.decl, tc.file, item)
 			if (err == nil) != tc.accept {
 				t.Fatalf("error = %v, accept = %t", err, tc.accept)
 			}
 		})
 	}
 	gen4 := roadmapItem{LeanHome: "TauCeti/Algebra/Jordan/FormallyReal.lean"}
-	if err := validateArea("namespace TauCeti\ntheorem isFormallyReal_iff_pair_and_sumSq : P := sorry\n", "isFormallyReal_iff_pair_and_sumSq", dir+"FormallyReal.lean", gen4); err != nil {
+	if err := project.validateArea("namespace TauCeti\ntheorem isFormallyReal_iff_pair_and_sumSq : P := sorry\n", "isFormallyReal_iff_pair_and_sumSq", dir+"FormallyReal.lean", gen4); err != nil {
 		t.Fatalf("gen4 item rejected: %v", err)
 	}
 }
@@ -661,7 +883,7 @@ func TestGenerateProbeReportsNodeHTTPError(t *testing.T) {
 		}
 		http.Error(w, "missing secret", http.StatusUnauthorized)
 	})
-	r := &runState{opts: runOptions{leanURL: "http://node", nodeHTTP: &http.Client{Transport: testTransport{node}}}, checks: map[string]*checkWait{}}
+	r := &runState{opts: runOptions{project: *tauCetiSpec(t).Project, leanURL: "http://node", nodeHTTP: &http.Client{Transport: testTransport{node}}}, checks: map[string]*checkWait{}}
 	g := &generator{run: r, modules: map[string]bool{"TauCeti.Base": true}}
 	position := 0
 	got := g.submit(context.Background(), item, "/work/tauceti/TauCeti/Algebra/foo.lean", text, "foo", true, nil, "medium", &position)
@@ -747,7 +969,7 @@ func TestGenerateAnnihilatorPathAndFeedback(t *testing.T) {
 	}
 	out := filepath.Join(dir, "out")
 	o := runOptions{tasks: items, image: image, out: out, keyFile: key, model: "mock", leanURL: "http://node", baseURL: "http://model", modelHTTP: &http.Client{Transport: testTransport{modelHandler}}, nodeHTTP: &http.Client{Transport: testTransport{node}}, lanes: 1, maxTokens: 1024, maxTurns: 20, budget: 1, allowPeak: true}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		journal, _ := os.ReadFile(filepath.Join(out, "journal.jsonl"))
 		t.Fatalf("%v: %s", err, journal)
 	}
@@ -793,10 +1015,11 @@ func TestGenerateAnnihilatorPathAndFeedback(t *testing.T) {
 }
 
 func TestRoadmapReferenceAvailability(t *testing.T) {
+	project := tauCetiSpec(t).Project
 	world := &World{files: map[string]string{"/work/tauceti/TauCetiRoadmap/A/README.md": "contents"}, dirs: map[string][]string{}}
 	world.index()
 	item := roadmapItem{Node: &roadmapNode{RoadmapRefs: []string{"TauCetiRoadmap/A/README.md:L1-L2", "TauCetiRoadmap/B/README.md:L3"}}}
-	got := roadmapReferenceInstructions(NewFS(world), item)
+	got := project.roadmapReferenceInstructions(NewFS(world), item)
 	for _, want := range []string{`"TauCetiRoadmap/A/README.md:L1-L2" is available`, `"TauCetiRoadmap/B/README.md:L3" is not available in the image`} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q: %s", want, got)

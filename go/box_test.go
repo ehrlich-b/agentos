@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -106,34 +107,37 @@ func TestBoxVLLMHTTP1AdmissionAndPricing(t *testing.T) {
 }
 
 func TestBoxBudgetStopsNewRequests(t *testing.T) {
-	image, _, tasks := integrationFixtures(t, 1)
-	calls := 0
-	var mu sync.Mutex
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		calls++
-		mu.Unlock()
-		time.Sleep(100 * time.Millisecond)
-		fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}]},"finish_reason":"tool_calls"}]}
+	// Only the simulated response delay should use the run's wall-time budget.
+	synctest.Test(t, func(t *testing.T) {
+		image, _, tasks := integrationFixtures(t, 1)
+		calls := 0
+		var mu sync.Mutex
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			time.Sleep(100 * time.Millisecond)
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}]},"finish_reason":"tool_calls"}]}
 
 data: {"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens":2}}
 
 data: [DONE]
 
 `)
+		})
+		out := filepath.Join(t.TempDir(), "out")
+		opts := runOptions{tasks: tasks, image: image, out: out, lanes: 1, maxInflight: 1, attempts: 1, maxTokens: 16, maxTurns: 3, budget: .0005, boxRate: 36, model: "deepseek-flash", leanURL: "http://node", baseURL: "http://vllm/v1", modelHTTP: vllmPipe(t, handler), nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}}
+		if err := runCommand(context.Background(), opts); err != nil {
+			t.Fatal(err)
+		}
+		report, err := readReport(out)
+		mu.Lock()
+		gotCalls := calls
+		mu.Unlock()
+		if err != nil || gotCalls != 1 || report.StopReason != "budget" || report.BoxUSD == nil || *report.BoxUSD <= opts.budget {
+			t.Fatalf("calls=%d report=%+v err=%v", gotCalls, report, err)
+		}
 	})
-	out := filepath.Join(t.TempDir(), "out")
-	opts := runOptions{tasks: tasks, image: image, out: out, lanes: 1, maxInflight: 1, attempts: 1, maxTokens: 16, maxTurns: 3, budget: .0005, boxRate: 36, model: "deepseek-flash", leanURL: "http://node", baseURL: "http://vllm/v1", modelHTTP: vllmPipe(t, handler), nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}}
-	if err := runCommand(context.Background(), opts); err != nil {
-		t.Fatal(err)
-	}
-	report, err := readReport(out)
-	mu.Lock()
-	gotCalls := calls
-	mu.Unlock()
-	if err != nil || gotCalls != 1 || report.StopReason != "budget" || report.BoxUSD == nil || *report.BoxUSD <= opts.budget {
-		t.Fatalf("calls=%d report=%+v err=%v", gotCalls, report, err)
-	}
 }
 
 func TestVLLMReasoningStream(t *testing.T) {

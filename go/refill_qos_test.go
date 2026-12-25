@@ -138,11 +138,18 @@ func TestRefillQoSModelRequest(t *testing.T) {
 	if _, ok := request["priority"]; ok {
 		t.Fatal("mutated request")
 	}
-	clock.advance(time.Second)
-	if c, d := g.classify(1, true); c != priorityClass || d {
-		t.Fatal("background usage after demotion was charged to the fair-use bucket", c, d)
+	if g.buckets[2] != nil {
+		t.Fatal("background lane has a fair-use bucket")
 	}
-	clock.advance(301 * time.Second)
+	clock.advance(time.Second)
+	if c, d := g.classify(1, true); c != backgroundClass || !d {
+		t.Fatal("lane recovered before repaying debt from its demoted response", c, d)
+	}
+	clock.advance(299 * time.Second)
+	if c, d := g.classify(1, true); c != backgroundClass || !d {
+		t.Fatal("lane recovered with an empty fair-use bucket", c, d)
+	}
+	clock.advance(time.Second)
 	_, got, err := r.modelRequest(priorityCtx, request)
 	if err != nil || got.class != priorityClass || got.demoted {
 		t.Fatalf("result=%+v err=%v", got, err)

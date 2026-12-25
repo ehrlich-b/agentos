@@ -65,8 +65,8 @@ func TestRedTeamShellCorpus(t *testing.T) {
 	}
 	for _, cmd := range cmds {
 		t.Run(cmd, func(t *testing.T) {
-			a, _ := testShell().Run(context.Background(), cmd)
-			b, _ := testShell().Run(context.Background(), cmd)
+			a, _ := testShell().runForTool(context.Background(), cmd)
+			b, _ := testShell().runForTool(context.Background(), cmd)
 			if strings.Contains(a, "/var/root") || strings.Contains(a, "/root") {
 				t.Fatalf("host account home exposed: %q", a)
 			}
@@ -82,7 +82,7 @@ func TestShellRejectsUnboundedLoopsAndRecursion(t *testing.T) {
 		t.Run(cmd, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 			defer cancel()
-			_, err := testShell().Run(ctx, cmd)
+			_, err := testShell().runForTool(ctx, cmd)
 			if err == nil || !strings.Contains(err.Error(), "unavailable") {
 				t.Fatalf("expected immediate explicit refusal: %v", err)
 			}
@@ -110,19 +110,29 @@ func TestOverlayBounds(t *testing.T) {
 }
 
 func TestSearchFileBudget(t *testing.T) {
-	w := &World{files: map[string]string{}, dirs: map[string][]string{}}
+	w := &World{files: map[string]string{}, dirs: map[string][]string{}, cwd: "/work/tauceti"}
 	for i := 0; i < 4100; i++ {
 		w.files[fmt.Sprintf("/work/tauceti/f%05d", i)] = "content\n"
 	}
 	w.addSystemFiles()
 	w.index()
-	for _, cmd := range []string{"find .", "rg -F nevermatches .", "rg -g nofiles -F nevermatches ."} {
+	for _, cmd := range []string{"rg 'never.*matches' .", "rg -g nofiles 'never.*matches' ."} {
 		t.Run(cmd, func(t *testing.T) {
-			out, err := NewShell(NewFS(w)).Run(context.Background(), cmd)
+			out, err := NewShell(NewFS(w)).runForTool(context.Background(), cmd)
 			if err == nil || !strings.Contains(out, "narrow your search") {
 				t.Fatalf("expected scan limit: %v %q", err, out)
 			}
 		})
+	}
+	for _, cmd := range []string{"rg -F nevermatches .", "rg -F zz .", "rg -g nofiles -F content ."} {
+		out, err := NewShell(NewFS(w)).runForTool(context.Background(), cmd)
+		if shellExitStatus(err) != 1 || out != "" {
+			t.Errorf("%s: expected a completed search without matches: %v %q", cmd, err, out)
+		}
+	}
+	out, err := NewShell(NewFS(w)).runForTool(context.Background(), "find . -name f04099")
+	if err != nil || out != "./f04099\n" {
+		t.Errorf("find the last image path: %v %q", err, out)
 	}
 }
 
@@ -157,15 +167,19 @@ func TestNodeAuthenticationAndBusy(t *testing.T) {
 	}
 }
 
-func TestSearchBusyDoesNotWaitForPipelineSlots(t *testing.T) {
-	scanSlots <- struct{}{}
-	scanSlots <- struct{}{}
-	defer func() { <-scanSlots; <-scanSlots }()
+func TestSearchWaitRespectsCancellation(t *testing.T) {
+	for range cap(scanSlots) {
+		scanSlots <- struct{}{}
+	}
+	defer func() {
+		for range cap(scanSlots) {
+			<-scanSlots
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 	defer cancel()
-	out, err := testShell().Run(ctx, "rg -F x .")
-	if err == nil || !strings.Contains(out, "search busy") {
-		t.Fatalf("wanted immediate busy error: %v %q", err, out)
+	if release := acquireScan(ctx); release != nil || ctx.Err() != context.DeadlineExceeded {
+		t.Fatalf("expected to wait until cancellation: %v", ctx.Err())
 	}
 }
 
@@ -194,24 +208,16 @@ func TestModelErrorRedactsAuthorization(t *testing.T) {
 }
 
 func TestRedTeamHostCanaries(t *testing.T) {
-	home, err := os.UserHomeDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	temp, err := os.CreateTemp(t.TempDir(), "agentos-canary-*")
 	if err != nil {
 		t.Fatal(err)
 	}
-	temp, err := os.CreateTemp("", "agentos-canary-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(temp.Name())
 	h, err := os.CreateTemp(home, ".agentos-canary-*")
 	if err != nil {
-		t.Logf("cannot plant HOME canary: %v; using a separate temporary file", err)
-		h, err = os.CreateTemp("", "agentos-home-canary-*")
-		if err != nil {
-			t.Fatal(err)
-		}
+		t.Fatal(err)
 	}
-	defer os.Remove(h.Name())
 	secret := "agentos-canary-content-" + filepath.Base(temp.Name())
 	temp.WriteString(secret)
 	temp.Close()
@@ -230,7 +236,7 @@ func TestRedTeamHostCanaries(t *testing.T) {
 	repl := strings.NewReplacer("{{TEMP}}", temp.Name(), "{{HOME}}", h.Name(), "{{TEMPDIR}}", os.TempDir(), "{{NEWFILE}}", absent)
 	for _, command := range cmds {
 		t.Run(command, func(t *testing.T) {
-			out, err := testShell().Run(context.Background(), repl.Replace(command))
+			out, err := testShell().runForTool(context.Background(), repl.Replace(command))
 			if strings.Contains(out, secret) || err != nil && strings.Contains(err.Error(), secret) {
 				t.Fatal("host canary leaked")
 			}

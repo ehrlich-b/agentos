@@ -82,15 +82,27 @@ or modify host data, leak credentials, affect another lane, exhaust the host,
 or forge an accepted proof. The intended trust boundaries are the virtual
 filesystem, the model API, and a separately jailed Linux Lean node.
 
-The shell uses an explicit virtual environment and filesystem handlers, refuses
-process substitution, background jobs, loops, shell functions, dynamic `eval`,
-`source`, `exec`, and timed commands. It caps the input command at 1 MiB, the
+The shell evaluates its embedded policy on parsed shell calls and their expanded
+arguments before dispatch. It also checks each argument vector produced by
+`xargs` or `find -exec`. Variable expansion, command substitution, stream
+input, and traversal results can supply data operands. Computed command names
+cannot select protected effects, and computed arguments cannot become nested
+shell code. Shell aliases, traps, and Git configuration overrides are refused.
+A named refusal restores the virtual overlay, metadata, and working directory
+from before the script. The shell also refuses process substitution, background
+jobs, loops, shell functions, and timed commands.
+It caps the input command at 1 MiB, the
 overlay at 64 MiB and 8192 entries, paths at 4096 bytes, `seq` at 100000 lines,
-and a grep/find traversal at 4096 entries and grep input at 64 MiB. Two searches
-may run concurrently; excess searches fail busy. These are partial limits, not
-a comprehensive per-lane CPU or memory boundary. The vendored interpreter no
-longer consults the host user database for named tilde expansion or system
-randomness for `SRANDOM` and unseeded `RANDOM`.
+and stdin grep input at 64 MiB. Recursive expression searches retain the
+4096-entry traversal limit. The same limit applies to unfiltered `find`.
+Literal filename filters, `find -type f` with a name or path filter, and
+case-sensitive, non-inverted literal text searches can cover the loaded image
+and overlay. The immutable index uses a
+2 KiB trigram signature per file plus path metadata. Four multi-file searches
+may run concurrently. Others wait up to one second or until cancellation.
+Single-file and stdin-only searches bypass the shared slots. These are partial
+limits. The vendored interpreter no longer consults the host user database for
+named tilde expansion or system randomness for `SRANDOM` and unseeded `RANDOM`.
 
 The Lean node requires a secret header (with a secret of at least 32 bytes from
 `--secret-file`) and caps concurrent HTTP requests at twice its slot count. Its
@@ -165,8 +177,9 @@ inference.
 - API authentication and the work queue do not isolate mutually untrusted local
   users with access to the secret. Permissions and delivery of that secret are
   the operator's responsibility. The request cap has not been load-tested.
-- The real 510 MB image has not been benchmarked. The 64 MiB search cap prevents
-  a full-image search, so the brief's 300 ms full-image requirement is unmet.
+- The offline scoreboard measures literal search on a synthetic 510 MiB,
+  10,000-file image with 16 concurrent lanes. Production image timings depend
+  on content and query selectivity.
 
 ## Regression corpus and measurements
 
@@ -176,7 +189,7 @@ temporary directory; if the environment denies writing to HOME it logs that
 fact and uses a second temporary file, so that fallback does not prove HOME
 isolation. Tests do not read a real API key or contact the real API.
 
-On Apple M4, darwin/arm64, Go benchmarks with a synthetic 1000-file, ~20 MiB
+Before indexing, Apple M4, darwin/arm64, Go benchmarks with a synthetic 1000-file, ~20 MiB
 source tree and `-benchtime=1s` measured: `cat` 20 KiB 20,825 ns/op, 89,976
 B/op, 104 allocs/op; literal `rg` 46,016,192 ns/op, 19,241,039 B/op, 11,494
 allocs/op; 20 KiB edit 2,380 ns/op, 22,256 B/op, 14 allocs/op; world fork

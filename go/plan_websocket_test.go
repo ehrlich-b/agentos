@@ -284,79 +284,210 @@ func TestPlanWebSocketLimitLatch(t *testing.T) {
 	}
 }
 
-func TestPlanWebSocketRefreshAndHandshake401(t *testing.T) {
-	for _, mode := range []string{"refresh", "401"} {
-		t.Run(mode, func(t *testing.T) {
-			fake := newAuthFake(t)
-			a := &planAuth{issuer: fake.issuer, dir: t.TempDir(), client: fake.client}
-			cred := planCredential{Issuer: a.issuer, ClientID: "oaiapp_test", AccessToken: "access", RefreshToken: "refresh", Scopes: planScope, Expiry: time.Now().Add(time.Hour)}
-			if e := a.save(cred); e != nil {
-				t.Fatal(e)
+func refreshingWSAuth(t *testing.T) (*planAuth, planCredential, *authFake) {
+	t.Helper()
+	fake := newAuthFake(t)
+	a := &planAuth{issuer: fake.issuer, dir: t.TempDir(), client: fake.client}
+	cred := planCredential{Issuer: a.issuer, ClientID: "oaiapp_test", AccessToken: "access", RefreshToken: "refresh", Scopes: planScope, Expiry: time.Now().Add(time.Hour)}
+	if e := a.save(cred); e != nil {
+		t.Fatal(e)
+	}
+	return a, cred, fake
+}
+
+func expectWSInput(t *testing.T, f *wsFake, previous string, want ...string) bool {
+	t.Helper()
+	op, raw, err := f.read()
+	var body struct {
+		Previous string `json:"previous_response_id"`
+		Input    []struct {
+			Content string `json:"content"`
+		} `json:"input"`
+	}
+	if err != nil || op != 1 || json.Unmarshal(raw, &body) != nil {
+		t.Error("invalid WebSocket request")
+		return false
+	}
+	if body.Previous != previous || len(body.Input) != len(want) {
+		t.Error("unexpected previous response ID or input count")
+		return false
+	}
+	for i, text := range want {
+		if body.Input[i].Content != text {
+			t.Error("unexpected input content")
+			return false
+		}
+	}
+	return true
+}
+
+func TestPlanWebSocketRefreshKeepsChain(t *testing.T) {
+	a, cred, fake := refreshingWSAuth(t)
+	var connections atomic.Int32
+	srv := fakeWSServer(t, func(r *http.Request, f *wsFake) {
+		if connections.Add(1) == 1 {
+			if r.Header.Get("Authorization") != "Bearer "+cred.AccessToken {
+				t.Error("first dial did not use the original credential")
 			}
-			requests := make(chan string, 3)
-			var connections atomic.Int32
-			srv := fakeWSServer(t, func(r *http.Request, f *wsFake) {
-				connections.Add(1)
-				_, p, e := f.read()
-				if e != nil {
-					return
-				}
-				requests <- string(p)
-				_ = f.write(1, true, completed("first"))
-				if mode == "401" {
-					return
-				}
-				_, p, e = f.read()
-				if e == nil {
-					requests <- string(p)
-					_ = f.write(1, true, completed("second"))
+			if !expectWSInput(t, f, "", "a") {
+				return
+			}
+			_ = f.write(1, true, completed("first"))
+			if expectWSInput(t, f, "first", "b") {
+				_ = f.write(1, true, completed("second"))
+			}
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer rotated-access" {
+			t.Error("new chain did not dial with the refreshed credential")
+		}
+		if expectWSInput(t, f, "", "a") {
+			_ = f.write(1, true, completed("other"))
+		}
+	})
+	c := &planResponseClient{auth: a, endpoint: srv.URL + "/v1", dialContext: srv.dial}
+	ctx, cancel := context.WithTimeout(wsContext("chain"), 10*time.Second)
+	defer cancel()
+	in := []json.RawMessage{planMessage("user", "a")}
+	if _, e := wsRequest(c, ctx, in); e != nil {
+		t.Fatal(e)
+	}
+	defer c.chains["chain"].close()
+	cred.Expiry = time.Now().Add(2 * time.Second)
+	if e := a.save(cred); e != nil {
+		t.Fatal(e)
+	}
+	time.Sleep(time.Until(cred.Expiry))
+	other, stopOther := context.WithTimeout(wsContext("other"), 5*time.Second)
+	defer stopOther()
+	if _, e := wsRequest(c, other, in); e != nil {
+		t.Fatal(e)
+	}
+	defer c.chains["other"].close()
+	r, e := wsRequest(c, ctx, append(in, planMessage("user", "b")))
+	if e != nil || !r.connectionReused || !r.previousUsed || connections.Load() != 2 || fake.refreshes.Load() != 1 {
+		t.Fatalf("continuation: reused=%t previous=%t connections=%d refreshes=%d error=%v", r.connectionReused, r.previousUsed, connections.Load(), fake.refreshes.Load(), e)
+	}
+}
+
+func TestPlanWebSocketHandshake401RefreshesOnce(t *testing.T) {
+	for _, rejectFresh := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reject_fresh_%t", rejectFresh), func(t *testing.T) {
+			a, cred, fake := refreshingWSAuth(t)
+			srv := fakeWSServer(t, func(_ *http.Request, f *wsFake) {
+				if expectWSInput(t, f, "", "a") {
+					_ = f.write(1, true, completed("first"))
 				}
 			})
-			if mode == "401" {
-				srv.reject = func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer access" }
+			var dials atomic.Int32
+			srv.reject = func(r *http.Request) bool {
+				if dials.Add(1) == 1 {
+					if r.Header.Get("Authorization") != "Bearer "+cred.AccessToken {
+						t.Error("first dial did not use the original credential")
+					}
+					return true
+				}
+				if r.Header.Get("Authorization") != "Bearer rotated-access" {
+					t.Error("retry did not use the refreshed credential")
+				}
+				return rejectFresh
 			}
 			c := &planResponseClient{auth: a, endpoint: srv.URL + "/v1", dialContext: srv.dial, recovery: newPlanRecovery(1, nil)}
-			ctx := wsContext("chain")
-			in := []json.RawMessage{planMessage("user", "a")}
-			_, e := wsRequest(c, ctx, in)
-			if e != nil {
+			ctx, cancel := context.WithTimeout(wsContext("chain"), 5*time.Second)
+			defer cancel()
+			r, e := wsRequest(c, ctx, []json.RawMessage{planMessage("user", "a")})
+			defer c.chains["chain"].close()
+			if rejectFresh && (r.httpStatus != 401 || e == nil) || !rejectFresh && (r.responseID != "first" || e != nil) || dials.Load() != 2 || fake.refreshes.Load() != 1 {
+				t.Fatalf("401 recovery: status=%d dials=%d refreshes=%d error=%v", r.httpStatus, dials.Load(), fake.refreshes.Load(), e)
+			}
+		})
+	}
+}
+
+func TestPlanWebSocketAuthCloseReplaysOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reason  string
+		rotated bool
+		fail    bool
+	}{
+		{name: "refresh", reason: "authentication failed"},
+		{name: "already_rotated", reason: "expired access token", rotated: true},
+		{name: "second_auth_close", reason: "unauthorized", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, cred, fake := refreshingWSAuth(t)
+			var connections atomic.Int32
+			closeAuth := func(f *wsFake) {
+				// Policy-violation close with a reason that names authentication.
+				p := binary.BigEndian.AppendUint16(nil, 1008)
+				_ = f.write(8, true, append(p, tc.reason...))
+				op, ack, e := f.read()
+				if e != nil || op != 8 || len(ack) != 2 {
+					t.Error("expected close acknowledgement containing the status code")
+				}
+			}
+			srv := fakeWSServer(t, func(r *http.Request, f *wsFake) {
+				if connections.Add(1) == 1 {
+					if r.Header.Get("Authorization") != "Bearer "+cred.AccessToken {
+						t.Error("first dial did not use the original credential")
+					}
+					if !expectWSInput(t, f, "", "a") {
+						return
+					}
+					_ = f.write(1, true, completed("first"))
+					if expectWSInput(t, f, "first", "b") {
+						closeAuth(f)
+					}
+					return
+				}
+				if r.Header.Get("Authorization") != "Bearer rotated-access" {
+					t.Error("reconnect did not use the refreshed credential")
+				}
+				if expectWSInput(t, f, "", "a", "b") {
+					if tc.fail {
+						closeAuth(f)
+					} else {
+						_ = f.write(1, true, completed("second"))
+					}
+				}
+			})
+			client := newModelClient(srv.URL+"/v1", "", 1)
+			client.plan = &planResponseClient{auth: a, endpoint: srv.URL + "/v1", transport: "websocket", dialContext: srv.dial}
+			ctx, cancel := context.WithTimeout(wsContext("chain"), 5*time.Second)
+			defer cancel()
+			messages := []Message{{Role: "user", Content: "a"}}
+			body := map[string]any{"model": "model", "messages": messages}
+			if _, e := client.planRequest(ctx, body); e != nil {
 				t.Fatal(e)
 			}
-			if mode == "401" {
-				counts := map[string]any{}
-				c.recovery.addCounters(counts)
-				if counts["handshake_rejections"].(map[string]int)["401"] != 1 {
-					t.Fatalf("missing 401 handshake: %v", counts)
-				}
-			}
-			first := <-requests
-			if strings.Contains(first, "previous_response_id") {
-				t.Fatal(first)
-			}
-			if mode == "refresh" {
-				cred.Expiry = time.Now().Add(-time.Hour)
-				if e := a.save(cred); e != nil {
+			defer client.plan.chains["chain"].close()
+			if tc.rotated {
+				if _, e := a.accessToken(ctx, true, cred.AccessToken); e != nil {
 					t.Fatal(e)
 				}
-				in = append(in, planMessage("user", "b"))
-				r, e := wsRequest(c, ctx, in)
-				if e != nil || r.connectionReused || r.previousUsed {
-					t.Fatalf("refresh reconnect: %+v %v", r, e)
-				}
-				second := <-requests
-				var body map[string]any
-				_ = json.Unmarshal([]byte(second), &body)
-				if body["previous_response_id"] != nil || len(body["input"].([]any)) != 2 {
-					t.Fatal(second)
-				}
-				if connections.Load() != 2 {
-					t.Fatal("did not reconnect")
+			}
+			body["messages"] = append(messages, Message{Role: "user", Content: "b"})
+			r, e := client.planRequest(ctx, body)
+			var authErr *planAuthError
+			if tc.fail && !errors.As(e, &authErr) || !tc.fail && e != nil {
+				t.Fatalf("auth close recovery error: %v", e)
+			}
+			if r.ConnectionReused || !r.PlanPreviousUsed || len(r.ConnectionIDs) != 2 || r.RetryCount != 0 || connections.Load() != 2 || fake.refreshes.Load() != 1 {
+				t.Fatalf("auth close recovery: reused=%t previous=%t attempts=%d retries=%d connections=%d refreshes=%d", r.ConnectionReused, r.PlanPreviousUsed, len(r.ConnectionIDs), r.RetryCount, connections.Load(), fake.refreshes.Load())
+			}
+			wantCloses := 1
+			if tc.fail {
+				wantCloses++
+			}
+			if len(r.PlanDiagnostics) != wantCloses {
+				t.Fatalf("auth close diagnostics: got %d, want %d", len(r.PlanDiagnostics), wantCloses)
+			}
+			for _, d := range r.PlanDiagnostics {
+				if d.TerminalEvent != "websocket_auth_close" || d.ErrorMessage != "" {
+					t.Error("auth close diagnostic should contain only the fixed event label")
 				}
 			}
-			if fake.refreshes.Load() != 1 {
-				t.Fatalf("refreshes=%d", fake.refreshes.Load())
-			}
-			c.chains["chain"].close()
 		})
 	}
 }

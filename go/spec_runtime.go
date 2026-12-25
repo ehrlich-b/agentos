@@ -28,16 +28,23 @@ type specRun struct {
 	canaryOnly     bool
 	resuming       bool
 	canaryReceipt  string
+	commandOptions commandOptionLimits
 }
 
 func (s RunSpec) options() runOptions {
 	o := runOptions{
-		tasks: s.Tasks.File, image: s.World.Image, attempts: s.Tasks.Attempts,
+		tasks: s.Tasks.File, image: s.World.Image, attempts: s.Tasks.Attempts, worldCWD: s.World.CWD,
 		maxTurns: 60, maxTokens: 16384, maxInflight: 1, provider: "deepseek",
 		firstTokenTimeout: 10 * time.Minute, followupTokenTimeout: 3 * time.Minute,
 		streamIdleTimeout: 2 * time.Minute, stallTimeout: 10 * time.Minute, leanTimeout: defaultLeanTimeout,
 		rejectionWarn: 2, rejectionStop: 3, reviewEffort: "low", reviewMaxTurns: 8, reviewMaxTokens: 16384,
 		inlineMax: defaultInlineMax, checkMode: "review", planTransport: "websocket",
+	}
+	if s.Project != nil {
+		o.project = *s.Project
+	}
+	if s.Context != nil {
+		o.contextEconomy = *s.Context
 	}
 	totalSessions := 0
 	for _, b := range s.Backends {
@@ -50,6 +57,8 @@ func (s RunSpec) options() runOptions {
 	for _, v := range s.Verifiers {
 		if v.Type == "lean" {
 			o.leanURL, o.nodeSecretFile, o.checkMode = v.URL, v.SecretFile, "lean"
+			o.leanRetryMax = defaultLeanRetryMax
+			o.leanStall = defaultLeanStall
 		}
 	}
 	if s.Tasks.Profile == "prompt" && o.checkMode != "lean" {
@@ -121,11 +130,19 @@ func (s RunSpec) buildBackends(o runOptions) ([]*runBackend, error) {
 
 func (s *specRun) prepare(o runOptions) error {
 	var err error
-	s.world, err = LoadWorld(o.image)
+	s.commandOptions, err = compileCommandOptionLimits(s.spec.CommandOptions)
 	if err != nil {
 		return err
 	}
-	s.tasks, err = readProfileTasks(o.tasks, s.spec.Tasks.Profile)
+	s.world, err = s.spec.World.load()
+	if err != nil {
+		return err
+	}
+	if s.usesLegacyTasks() {
+		s.tasks, err = readTasks(o.tasks)
+	} else {
+		s.tasks, err = readProfileTasks(o.tasks, s.spec.Tasks.Profile)
+	}
 	if err != nil {
 		return err
 	}
@@ -255,7 +272,16 @@ func (s *specRun) answerFile() string {
 	return "answers.jsonl"
 }
 
-func (s *specRun) preflight(o runOptions, backends []*runBackend, print bool) error {
+func (s *specRun) usesLegacyTasks() bool {
+	return s.spec.Legacy != nil && s.spec.Legacy.Mode == "run"
+}
+
+func (s *specRun) preflight(o runOptions, backends []*runBackend, dryRun bool) error {
+	if dryRun && (s.usesLegacyTasks() || slices.ContainsFunc(s.tasks, task.generatesRows)) {
+		if err := runTaskMode(&o, s.tasks); err != nil {
+			return err
+		}
+	}
 	if p := s.spec.Policy; p != nil && p.Canary != nil && len(s.tasks)/len(backends) < p.Canary.TasksPerBackend {
 		return fmt.Errorf("canary needs %d distinct tasks per backend across %d backends, found %d tasks", p.Canary.TasksPerBackend, len(backends), len(s.tasks))
 	}
@@ -263,6 +289,10 @@ func (s *specRun) preflight(o runOptions, backends []*runBackend, print bool) er
 	var problems []error
 	for i := range s.tasks {
 		t := &s.tasks[i]
+		if t.generatesRows() && !dryRun {
+			problems = append(problems, fmt.Errorf("task %s: %s tasks require legacy run flags", t.ID, t.Kind))
+			continue
+		}
 		t.verifiers = s.verifiers(*t)
 		if !t.isRead() && s.spec.World.Access != "overlay" {
 			problems = append(problems, fmt.Errorf("task %s: lean_proof requires world overlay", t.ID))
@@ -299,7 +329,7 @@ func (s *specRun) preflight(o runOptions, backends []*runBackend, print bool) er
 		t.specUser, t.inlineOmissions = "", nil
 	}
 	for _, b := range backends {
-		if print {
+		if dryRun {
 			fmt.Printf("Backend %s: maximum estimated prefill %d tokens, context %d\n", b.name, peaks[b.name], b.contextLimit())
 		}
 		if b.spec.Provider == "openai-plan" && oneOf(b.spec.Billing, "plan", "metered") {
@@ -411,7 +441,7 @@ func specRunName(out, fallback string) string {
 	return fallback
 }
 
-func lockSpecRun(dir string) (*os.File, error) {
+func lockRunDirectory(dir string) (*os.File, error) {
 	file, err := os.OpenFile(filepath.Join(dir, ".run.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err

@@ -142,14 +142,18 @@ func (c *modelClient) flexHTTP(ctx context.Context, method, url string, raw []by
 		connectionIDs = append(connectionIDs, connectionID)
 	}}
 	req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
-	observer, _ := ctx.Value(httpAttemptContextKey{}).(httpAttemptObserver)
+	waited, err := paceHTTPAttempt(ctx)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	observer := httpObserver(ctx, waited)
 	id, at := newRunID(), time.Now()
 	if observer != nil {
 		billable := ""
 		if method != http.MethodPost || strings.HasSuffix(url, "/cancel") {
 			billable = "nonbillable"
 		}
-		if err := observer(true, id, try, at, 0, billable, 0, 0); err != nil {
+		if err := observer(true, id, try, at, 0, billable, 0, 0, nil); err != nil {
 			return 0, nil, nil, flexJournalError{err}
 		}
 	}
@@ -162,17 +166,17 @@ func (c *modelClient) flexHTTP(ctx context.Context, method, url string, raw []by
 		// Submit is not idempotent. Never let the transport replay it.
 		req.GetBody = nil
 	}
-	finish := func(status int, outcome string, received int64) error {
+	finish := func(status int, outcome string, received int64, failure *httpErrorFields) error {
 		sent := upload.n.Load()
 		out.BytesSent += sent
 		out.BytesReceived += received
 		if observer != nil {
-			return observer(false, id, try, at, status, outcome, sent, received)
+			return observer(false, id, try, at, status, outcome, sent, received, failure)
 		}
 		return nil
 	}
 	out.HTTPStatus = 0
-	resp, err := doRequest(c.client, req)
+	resp, err := doModelRequest(c.client, req)
 	traceMu.Lock()
 	if connectionID != "" {
 		out.ConnectionID, out.ConnectionReused = connectionID, connectionReused
@@ -191,7 +195,7 @@ func (c *modelClient) flexHTTP(ctx context.Context, method, url string, raw []by
 	}
 	traceMu.Unlock()
 	if err != nil {
-		if journalErr := finish(0, "network", 0); journalErr != nil {
+		if journalErr := finish(0, "network", 0, nil); journalErr != nil {
 			return 0, nil, nil, flexJournalError{journalErr}
 		}
 		return 0, nil, nil, err
@@ -202,10 +206,10 @@ func (c *modelClient) flexHTTP(ctx context.Context, method, url string, raw []by
 	outcome := "ok"
 	if err != nil || len(data) > 8<<20 {
 		outcome = "read_error"
-	} else if resp.StatusCode >= 400 {
+	} else if resp.StatusCode >= 300 {
 		outcome = fmt.Sprintf("http_%d", resp.StatusCode)
 	}
-	if journalErr := finish(resp.StatusCode, outcome, int64(len(data))); journalErr != nil {
+	if journalErr := finish(resp.StatusCode, outcome, int64(len(data)), modelHTTPError(resp.StatusCode, resp.Header, data)); journalErr != nil {
 		return resp.StatusCode, resp.Header, nil, flexJournalError{journalErr}
 	}
 	if err != nil {
@@ -430,7 +434,7 @@ func (c *modelClient) flexRequest(ctx context.Context, body any, canRetry ...fun
 						for i, item := range out.Message.planItems {
 							var v any
 							if json.Unmarshal(item, &v) == nil {
-								out.Message.planItems[i], _ = json.Marshal(redactJSONValue(v, c.key))
+								out.Message.planItems[i], _ = json.Marshal(redactValue(v, c.key))
 							}
 						}
 					}

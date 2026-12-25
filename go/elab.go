@@ -167,6 +167,7 @@ func (n *leanNode) elab(ctx context.Context, req checkRequest) (elabResult, erro
 		if data, e := os.ReadFile(cache); e == nil {
 			var cached elabResult
 			if json.Unmarshal(data, &cached) == nil && (cached.Outcome == "sorry_only" || cached.Outcome == "errors" || cached.Outcome == "clean") {
+				n.cache.touch(cache)
 				n.mu.Unlock()
 				return cached, nil
 			}
@@ -189,24 +190,27 @@ func (n *leanNode) elab(ctx context.Context, req checkRequest) (elabResult, erro
 		defer func() { n.mu.Lock(); delete(n.inflight, key); close(ch); n.mu.Unlock() }()
 		break
 	}
-	select {
-	case n.slots <- struct{}{}:
-		defer func() { <-n.slots }()
-	case <-ctx.Done():
+	slot := n.takeSlot(ctx)
+	if slot == 0 {
 		return result, nil
 	}
-	work := filepath.Join(n.work, key)
-	if os.MkdirAll(work, 0700) != nil {
+	defer n.releaseSlot(slot)
+	if worker := n.warmSlot(slot); worker != nil {
+		worker.stop()
+	}
+	work, err := n.requestWork(key)
+	if err != nil {
 		return result, nil
 	}
+	defer os.RemoveAll(work)
 	file := filepath.Join(work, "Check.lean")
 	if os.WriteFile(file, []byte(req.Text), 0600) != nil {
 		return result, nil
 	}
 	start := time.Now()
-	output, _, code, runErr := n.run(ctx, work, file)
+	output, stderr, code, runErr := n.run(ctx, work, file)
 	result.ElaborationMS = time.Since(start).Milliseconds()
-	messages := parseLeanMessages(output)
+	messages := append(parseLeanMessages(output), parseLeanMessages(stderr)...)
 	hasError, hasSorry := false, false
 	for _, m := range messages {
 		result.Diagnostics = append(result.Diagnostics, elabDiagnostic{m.Severity, m.Line, m.Column, trimDiagnostic(m.Text)})
@@ -230,19 +234,6 @@ func (n *leanNode) elab(ctx context.Context, req checkRequest) (elabResult, erro
 		// Diagnostics without a sorry are neither clean nor a usable hole.
 		result.Outcome = "errors"
 	}
-	if os.MkdirAll(filepath.Dir(cache), 0700) == nil {
-		data, _ := json.Marshal(result)
-		if f, e := os.CreateTemp(filepath.Dir(cache), "cache-*"); e == nil {
-			name := f.Name()
-			_, e = f.Write(data)
-			if closeErr := f.Close(); e == nil {
-				e = closeErr
-			}
-			if e == nil {
-				_ = os.Rename(name, cache)
-			}
-			_ = os.Remove(name)
-		}
-	}
+	n.storeVerdict(cache, result)
 	return result, nil
 }

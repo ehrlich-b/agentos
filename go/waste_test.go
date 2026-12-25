@@ -55,13 +55,13 @@ func TestGeneratePromptPrioritizesSubmittingOneHoleProblems(t *testing.T) {
 		r.Body = io.NopCloser(bytes.NewReader(data))
 		model.ServeHTTP(w, r)
 	})}}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	if len(messages) < 2 || messages[0].Role != "system" {
 		t.Fatalf("missing system prompt: %+v", messages)
 	}
-	for _, want := range []string{"do not prove the target or spend turns proving auxiliary theorems", "Once lean_elab returns sorry_only, submit that problem promptly", "after any edit, call lean_elab again before submitting", "4096-entry traversal limit even with filename filters or head", "Use ls to choose a relevant subdirectory"} {
+	for _, want := range []string{"do not prove the target or spend turns proving auxiliary theorems", "Once lean_elab returns sorry_only, submit that problem promptly", "after any edit, call lean_elab again before submitting", "4096-entry traversal limit", "Use ls to choose a relevant subdirectory", "find -type f with a name or path filter"} {
 		if !strings.Contains(messages[0].Content, want) {
 			t.Errorf("system prompt missing %q", want)
 		}
@@ -166,7 +166,7 @@ func TestGenerateRejectionBreakerAndJournal(t *testing.T) {
 		rules = append(rules, fakeRule{Turn: i, Tool: "submit_problem", Arguments: raw})
 	}
 	o, out := wasteFixture(t, 1, rules)
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(out, "journal.jsonl"))
@@ -203,7 +203,7 @@ func TestGenerateCanaryBlocksContinuation(t *testing.T) {
 	o, out := wasteFixture(t, 4, rules)
 	o.canary = 1
 	o.lanes = 3
-	if err := generateCommand(context.Background(), o); err == nil {
+	if err := runTauCetiGeneration(t, o); err == nil {
 		t.Fatal("expected failing canary")
 	}
 	data, err := os.ReadFile(filepath.Join(out, "journal.jsonl"))
@@ -223,7 +223,7 @@ func TestGenerateYieldGuardStopsAdmission(t *testing.T) {
 	o, out := wasteFixture(t, 3, []fakeRule{{Turn: 1, Tool: "submit_problem", Arguments: raw}, {Turn: 2, Tool: "give_up", Arguments: json.RawMessage(`{"reason":"blocked"}`)}})
 	o.yieldGuard = true
 	o.yieldWarmupSubmits = 1
-	if err := generateCommand(context.Background(), o); err == nil {
+	if err := runTauCetiGeneration(t, o); err == nil {
 		t.Fatal("expected yield guard error")
 	}
 	data, _ := os.ReadFile(filepath.Join(out, "journal.jsonl"))
@@ -294,7 +294,7 @@ func TestGeneratePathRejectionBreaker(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(elabResult{Outcome: "sorry_only"})
 	})
 	o.nodeHTTP = &http.Client{Transport: testTransport{node}}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(filepath.Join(out, "journal.jsonl"))
@@ -326,7 +326,7 @@ func TestGeneratePassingCanaryContinues(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(checkResult{Outcome: "error", ErrorCount: 1})
 	})
 	o.nodeHTTP = &http.Client{Transport: testTransport{node}}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		data, _ := os.ReadFile(filepath.Join(out, "journal.jsonl"))
 		t.Fatalf("%v: %s", err, data)
 	}
@@ -336,5 +336,13 @@ func TestGeneratePassingCanaryContinues(t *testing.T) {
 	next := strings.Index(str, `"task":"item1","tool"`)
 	if canary < 0 || next < canary || !strings.Contains(str, `"passed":true`) {
 		t.Fatalf("canary ordering %s", data)
+	}
+	o.resume = out
+	if err := runTauCetiGeneration(t, o); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "journal.jsonl"))
+	if err != nil || strings.Count(string(data), `"event":"canary"`) != 1 || strings.Count(string(data), `"event":"attempt_start"`) != 2 {
+		t.Fatalf("resume repeated completed attempts or the canary: %v\n%s", err, data)
 	}
 }

@@ -160,6 +160,9 @@ func (r *runState) initSpecScheduler(previous *resumeState) {
 }
 
 func (r *runState) recordSpecYield(name, outcome string, backendSpent, totalSpent float64, log bool) bool {
+	if outcome == "infra_error" {
+		return false
+	}
 	stopAll := false
 	for _, row := range []struct {
 		name    string
@@ -447,7 +450,7 @@ func (r *runState) runDuplicates(ctx context.Context, tasks []task, previous *re
 		}
 		attemptCtx := context.WithValue(ctx, backendContextKey{}, b)
 		attemptCtx = context.WithValue(attemptCtx, backendRoundKey{}, 1)
-		stats := r.runAttempt(attemptCtx, 1, j, nil)
+		stats := r.runAttempt(attemptCtx, 1, j, nil, nil)
 		r.releaseBackend(b, stats)
 		r.logAttempt(attemptCtx, map[string]any{"event": "duplicate_end", "task": original, "outcome": stats.Outcome, "verdict": stats.Verdict})
 	}

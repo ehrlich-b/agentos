@@ -1,0 +1,59 @@
+[
+  {
+    "name": "headline",
+    "header": "module\npublic import Mathlib\npublic section",
+    "variants": [
+      {
+        "kind": "valid",
+        "body": "exact seed",
+        "count": 1
+      },
+      {
+        "kind": "error",
+        "body": "exact doesNotExist",
+        "count": 1
+      }
+    ]
+  },
+  {
+    "name": "leaf",
+    "header": "import Mathlib.Data.Nat.Notation",
+    "variants": [
+      {
+        "kind": "valid",
+        "body": "exact seed",
+        "count": 15
+      },
+      {
+        "kind": "standard-axiom",
+        "body": "exact Classical.choice (show Nonempty True from ⟨seed⟩)",
+        "count": 5
+      },
+      {
+        "kind": "error",
+        "body": "exact doesNotExist",
+        "count": 20
+      },
+      {
+        "kind": "timeout",
+        "body": "sleep 15000\n  exact seed",
+        "count": 2
+      },
+      {
+        "kind": "axioms",
+        "body": "exact extra",
+        "count": 8
+      },
+      {
+        "kind": "wrong-statement",
+        "body": "exact seed",
+        "count": 6
+      },
+      {
+        "kind": "sorry",
+        "body": "sorry",
+        "count": 2
+      }
+    ]
+  }
+]

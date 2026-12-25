@@ -1,0 +1,353 @@
+[
+  {
+    "command": "sort -rn nums",
+    "stdout": "9\n6\n5\n4\n3\n2\n1\n1\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "sort -t, -k2 -n table.csv",
+    "stdout": "name,score\nbob,72\ncy,85\nada,90\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "sort -k2,2 -u fields",
+    "stdout": "zulu alpha\ngamma beta\nbeta zeta\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "sort -f cases",
+    "stdout": "Aardvark\naardvark\nBear\nbear\nzebra\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "tail -n +2 f",
+    "stdout": "\nsecond\nthird without newline",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "tail -c 5 f",
+    "stdout": "wline",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "head -n -1 f",
+    "stdout": "alpha\n\nsecond\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "head -c 10 f",
+    "stdout": "alpha\n\nsec",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cut -d, -f2 table.csv",
+    "stdout": "score\n90\n72\n85\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cut -f1,3 columns",
+    "stdout": "one\tthree\nsolo\n\tlast\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cut -c1-3 f",
+    "stdout": "alp\n\nsec\nthi\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "nl f",
+    "stdout": "     1\talpha\n       \n     2\tsecond\n     3\tthird without newline\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "wc -l a b",
+    "stdout": " 1 a\n 2 b\n 3 total\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "wc -l < f",
+    "stdout": "3\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "wc -c f",
+    "stdout": "35 f\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "basename src/main.go .go",
+    "stdout": "main\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "tr '[:lower:]' '[:upper:]' < f",
+    "stdout": "ALPHA\n\nSECOND\nTHIRD WITHOUT NEWLINE",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "tr -d '\\n' < f",
+    "stdout": "alphasecondthird without newline",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "uniq -c repeat",
+    "stdout": "      2 alpha\n      1 beta\n      1 Gamma\n      2 gamma\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "uniq -d repeat",
+    "stdout": "alpha\ngamma\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "ls -a",
+    "stdout": "-report\n.\n..\n.hidden\na\nb\ncases\ncolumns\ncontrol\ndir\ndir1\ndir2\nempty\nf\nfields\nnums\nprecise\nrepeat\nsections\nsrc\ntable.csv\nutf8\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "ls -1",
+    "stdout": "-report\na\nb\ncases\ncolumns\ncontrol\ndir\ndir1\ndir2\nempty\nf\nfields\nnums\nprecise\nrepeat\nsections\nsrc\ntable.csv\nutf8\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "ls dir1 dir2",
+    "stdout": "dir1:\nz\n\ndir2:\na\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "ls -R dir",
+    "stdout": "dir:\nsub\nvisible\n\ndir/sub:\nchild\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "ls missing",
+    "stderr": "ls: cannot access 'missing': No such file or directory\n",
+    "status": 2
+  },
+  {
+    "command": "cat missing",
+    "stderr": "cat: missing: No such file or directory\n",
+    "status": 1
+  },
+  {
+    "command": "cat -n f",
+    "stdout": "     1\talpha\n     2\t\n     3\tsecond\n     4\tthird without newline",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cat -A control",
+    "stdout": "col^Iend^M$\n$\n$\n^A^?M-^@M-^?$\nlast",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "sort -n precise",
+    "stdout": "-.04\n-0.04\n.09\n.09000000000000000001\n100000000000000000000.0000000000000\n100000000000000000000.0000000000001\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "sort -nk2,2 fields",
+    "stdout": "alpha zeta\nbeta zeta\ngamma beta\nzulu alpha\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "sort --field-separator=, --key=2,2nr table.csv",
+    "stdout": "ada,90\ncy,85\nbob,72\nname,score\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "sort empty",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "tail --bytes=+3 f",
+    "stdout": "pha\n\nsecond\nthird without newline",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "head -2 a b",
+    "stdout": "==> a <==\nalpha\n\n==> b <==\nbeta\nbeta\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "head -n2 missing a b",
+    "stdout": "==> a <==\nalpha\n\n==> b <==\nbeta\nbeta\n",
+    "stderr": "head: cannot open 'missing' for reading: No such file or directory\n",
+    "status": 1
+  },
+  {
+    "command": "head -qv -n1 a",
+    "stdout": "==> a <==\nalpha\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "tail -qn1 a b",
+    "stdout": "alpha\nbeta\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cut -c1-2 utf8",
+    "stdout": "é\nab\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cut -s -f2 columns",
+    "stdout": "two\nx\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "nl sections",
+    "stdout": "     1\ttop\n\n       header\n\n     1\tbody\n       \n     2\tline\n\n       footer\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "nl a missing b",
+    "stdout": "     1\talpha\n     2\tbeta\n     3\tbeta\n",
+    "stderr": "nl: missing: No such file or directory\n",
+    "status": 1
+  },
+  {
+    "command": "wc -lwc a control",
+    "stdout": " 1  1  6 a\n 4  4 20 control\n 5  5 26 total\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cat a | wc",
+    "stdout": "      1       1       6\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "wc -mc utf8",
+    "stdout": "10 11 utf8\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "basename -as.go src/main.go another.go .go",
+    "stdout": "main\nanother\n.go\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "basename -z -- / ''",
+    "stdout": "/\u0000",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "tr 'a-z' 'A-Z' < f",
+    "stdout": "ALPHA\n\nSECOND\nTHIRD WITHOUT NEWLINE",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "tr '[:lower:]' '[:lower:]' < f",
+    "stdout": "alpha\n\nsecond\nthird without newline",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "tr --delete '[:space:]' < f",
+    "stdout": "alphasecondthirdwithoutnewline",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "uniq -ic repeat",
+    "stdout": "      2 alpha\n      1 beta\n      3 Gamma\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "ls -1aA dir",
+    "stdout": ".secret\nsub\nvisible\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "ls -AR dir",
+    "stdout": "dir:\n.secret\nsub\nvisible\n\ndir/.secret:\ndeep\n\ndir/sub:\nchild\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "ls -1 dir2 a dir1 missing",
+    "stdout": "a\n\ndir1:\nz\n\ndir2:\na\n",
+    "stderr": "ls: cannot access 'missing': No such file or directory\n",
+    "status": 2
+  },
+  {
+    "command": "ls -d dir2 a dir1",
+    "stdout": "a\ndir1\ndir2\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "ls -- -report",
+    "stdout": "-report\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cat -ns a control f",
+    "stdout_hex": "20202020203109616c7068610a20202020203209636f6c09656e640d0a202020202033090a20202020203409017f80ff0a202020202035096c617374616c7068610a202020202036090a202020202037097365636f6e640a20202020203809746869726420776974686f7574206e65776c696e65",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cat -bET f control",
+    "stdout_hex": "20202020203109616c706861240a240a202020202032097365636f6e64240a20202020203309746869726420776974686f7574206e65776c696e65636f6c5e49656e645e4d240a240a240a20202020203409017f80ff240a202020202035096c617374",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cat -- -report",
+    "stdout": "a dash file\n",
+    "stderr": "",
+    "status": 0
+  },
+  {
+    "command": "cat f - b < a",
+    "stdout": "alpha\n\nsecond\nthird without newlinealpha\nbeta\nbeta\n",
+    "stderr": "",
+    "status": 0
+  }
+]

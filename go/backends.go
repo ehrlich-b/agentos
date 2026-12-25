@@ -272,11 +272,15 @@ func (b *runBackend) tag(v map[string]any) {
 }
 
 func (r *runState) logAttempt(ctx context.Context, v map[string]any) error {
+	tagAttempt(ctx, v)
+	return r.log(v)
+}
+
+func tagAttempt(ctx context.Context, v map[string]any) {
 	if round, ok := ctx.Value(backendRoundKey{}).(int); ok {
 		v["round"] = round
 	}
 	backendFrom(ctx).tag(v)
-	return r.log(v)
 }
 
 func (r *runState) reserveModel(ctx context.Context, amount float64) error {
@@ -509,6 +513,10 @@ func (r *runState) runPooledTask(ctx context.Context, lane int, j job, previous 
 	if previous != nil {
 		invalidAnswers = previous.invalidAnswers[j.task.ID]
 	}
+	var fork *attemptFork
+	if r.opts.specRun != nil && r.opts.attempts > 1 && r.opts.specRun.spec.Tasks.ForkAfterTurn > 0 {
+		fork = &attemptFork{afterTurn: r.opts.specRun.spec.Tasks.ForkAfterTurn}
+	}
 	round, next := 1, 1
 	coldRestarts := 0
 	coldLimit := int(^uint(0) >> 1)
@@ -517,9 +525,21 @@ func (r *runState) runPooledTask(ctx context.Context, lane int, j job, previous 
 	}
 	excluded := map[string]bool{}
 	var from attemptStats
+	// A packet conflict invalidates the accepted attempt for scheduling,
+	// while its history and attempt number remain part of the journal.
+	if previous != nil && previous.packetRetry[j.task.ID] {
+		lastAccepted := -1
+		for i, attempt := range past {
+			next = max(next, attempt.ID+1)
+			if attempt.Outcome == "accepted" {
+				lastAccepted = i
+			}
+		}
+		past = past[lastAccepted+1:]
+	}
 	for _, attempt := range past {
 		next = max(next, attempt.ID+1)
-		if attempt.Outcome == "accepted" || attempt.Outcome == "stuck_rejection" {
+		if attempt.Outcome == "accepted" || attempt.Outcome == "stuck_rejection" && !attempt.Forked {
 			return
 		}
 		if attempt.Round < round {
@@ -576,10 +596,10 @@ func (r *runState) runPooledTask(ctx context.Context, lane int, j job, previous 
 			}
 			r.logAttempt(attemptCtx, map[string]any{"event": event, "task": j.task.ID, "lane": lane, "attempt": next, "from_attempt": from.ID, "from_backend": from.Backend, "reason": from.Outcome})
 		}
-		stats := r.runAttempt(attemptCtx, lane, j, &invalidAnswers)
+		stats := r.runAttempt(attemptCtx, lane, j, &invalidAnswers, fork)
 		r.releaseBackend(b, stats)
 		next++
-		if stats.Outcome == "accepted" || stats.Outcome == "stuck_rejection" {
+		if stats.Outcome == "accepted" || stats.Outcome == "stuck_rejection" && !stats.Forked {
 			return
 		}
 		if failoverOutcome(stats.Outcome) {
@@ -638,6 +658,7 @@ func (r *runState) retryChargeContext(ctx context.Context, prices tokenPrices, p
 		// the failed try separately once it has produced billable output.
 		b.spent += cost
 		r.spent += cost
+		r.checkFollowBudgetLocked(0)
 		if b.budget != nil && b.spent+b.reserved > *b.budget {
 			return errBackendBudget
 		}

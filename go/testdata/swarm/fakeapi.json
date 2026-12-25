@@ -1,0 +1,4 @@
+[
+  {"turn": 1, "tool": "bash", "arguments": {"command": "cat /work/demo/welcome.txt"}},
+  {"last_tool_contains": "Hello from the shared world.", "tool": "submit", "arguments": {"answer": {"greeting": "Hello from the shared world."}}}
+]

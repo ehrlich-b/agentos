@@ -20,6 +20,8 @@ import (
 	"time"
 )
 
+const processSandboxImplemented = true
+
 type sandboxPlan struct {
 	executable string
 	inputs     []string
@@ -134,9 +136,17 @@ func prepareSandbox(o runOptions, ips []string, extraInputs ...string) (sandboxP
 		return p, err
 	}
 	for _, f := range append(append(append([]string{}, p.inputs...), p.executable), runtime...) {
-		rel, e := filepath.Rel(p.out, f)
-		if e == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return p, fmt.Errorf("sandbox output directory contains a protected input or runtime path")
+		for _, dir := range []string{p.out, o.subqPermits.dir} {
+			if dir == "" {
+				continue
+			}
+			rel, err := filepath.Rel(dir, f)
+			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if dir == p.out {
+					return p, fmt.Errorf("sandbox output directory contains a protected input or runtime path")
+				}
+				return p, fmt.Errorf("SubQ shared slot directory contains a protected input or runtime path")
+			}
 		}
 	}
 	return p, nil
@@ -297,9 +307,47 @@ func resolveSandboxEndpoint(ctx context.Context, raw string) (sandboxEndpoint, e
 }
 
 func sandboxRun(ctx context.Context, o runOptions, args []string) error {
+	if o.command == "run" && o.specRun == nil {
+		var tasks []task
+		var err error
+		if o.tasksFollow {
+			tasks, err = newTaskFileFollower(o.tasks).read()
+		} else {
+			tasks, err = readTasks(o.tasks)
+		}
+		if err != nil {
+			return err
+		}
+		if err := runTaskMode(&o, tasks); err != nil {
+			return err
+		}
+		if err := o.validateBudgetDrain(tasks); err != nil {
+			return err
+		}
+	}
 	primary := o
 	cfg := sandboxNetwork{}
 	var extraInputs, extraPorts []string
+	if o.worldSpecFile != "" {
+		spec, err := canonicalExisting(o.worldSpecFile)
+		if err != nil {
+			return err
+		}
+		extraInputs = append(extraInputs, spec)
+		args = append(args, "--spec", spec)
+	}
+	if o.subqPermits.dir != "" {
+		key, err := readModelKey(o)
+		if err != nil {
+			return err
+		}
+		// Check the configuration before resolving or contacting endpoints.
+		permits, err := openSubQPermits(ctx, o.subqPermits, o.baseURL, key)
+		if err != nil {
+			return err
+		}
+		permits.root.Close()
+	}
 	var primaryEndpoint sandboxEndpoint
 	needsPlan := o.provider == "openai-plan"
 	if o.backendsFile != "" || o.specRun != nil {
@@ -413,6 +461,38 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 	if err != nil {
 		return err
 	}
+	if dir := o.subqPermits.dir; dir != "" {
+		// The child starts in the output directory, so use the resolved path.
+		args = append(args, "--subq-shared-slot-dir", dir)
+		for p := filepath.Dir(dir); p != "/"; p = filepath.Dir(p) {
+			profile += "(allow file-read-metadata (literal " + sbQuote(p) + "))\n"
+		}
+		profile += "(allow file-read* file-write* (subpath " + sbQuote(dir) + "))\n"
+	}
+	taskPath := plan.inputs[0]
+	if o.tasksFollow {
+		parent, err := canonicalExisting(filepath.Dir(o.tasks))
+		if err != nil {
+			return err
+		}
+		taskPath = filepath.Join(parent, filepath.Base(o.tasks))
+		// The marker can be created after the sandbox starts. Grant metadata
+		// for that literal path and its parent, without granting directory reads.
+		for _, name := range []string{parent, taskPath, taskPath + ".done"} {
+			profile += "(allow file-read-metadata (literal " + sbQuote(name) + "))\n"
+		}
+	}
+	if o.maxInflightFile != "" {
+		path, err := resolveInflightFilePath(o.maxInflightFile)
+		if err != nil {
+			return err
+		}
+		for dir := filepath.Dir(path); dir != "/"; dir = filepath.Dir(dir) {
+			profile += "(allow file-read-metadata (literal " + sbQuote(dir) + "))\n"
+		}
+		profile += "(allow file-read* (literal " + sbQuote(path) + "))\n"
+		args = append(args, "--max-inflight-file", path)
+	}
 	if needsPlan {
 		profile, err = planSandboxProfile(profile, cfg.PlanHome, plan.out)
 		if err != nil {
@@ -432,7 +512,11 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 	}
 	cmdArgs := append([]string{"-p", profile, plan.executable, command}, args...)
 	if o.specRun == nil {
-		cmdArgs = append(cmdArgs, inputFlag, plan.inputs[0], "--image", plan.inputs[1], "--out", plan.out, "--no-sandbox")
+		cmdArgs = append(cmdArgs, inputFlag, taskPath, "--image", plan.inputs[1], "--out", plan.out, "--no-sandbox")
+		if o.tasksFollow {
+			// Use the same mode that selected the sandbox's network permissions.
+			cmdArgs = append(cmdArgs, "--check-mode", o.checkMode)
+		}
 		idx := 2
 		if o.nodeSecretFile != "" {
 			cmdArgs = append(cmdArgs, "--node-secret-file", plan.inputs[idx])
@@ -455,6 +539,9 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 		if o.resume != "" {
 			cmdArgs = append(cmdArgs, "--resume", plan.out)
 		}
+		if o.command == "generate" && o.drainFile != "" {
+			cmdArgs = append(cmdArgs, "--drain-file", o.drainFile)
+		}
 	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", cmdArgs...)
 	// The caller's cwd need not be readable under the profile.
@@ -464,7 +551,7 @@ func sandboxRun(ctx context.Context, o runOptions, args []string) error {
 	cmd.Env = []string{"TMPDIR=" + temp, "AGENTOS_SANDBOX_NETWORK_FD=3"}
 	if cfg.PlanHome != "" {
 		cmd.Env = append(cmd.Env, "HOME="+cfg.PlanHome)
-	} else if o.specRun != nil {
+	} else if o.specRun != nil || o.worldSpecFile != "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return err
@@ -567,7 +654,9 @@ func pinnedSandboxModel(o runOptions, ep sandboxEndpoint, cfg sandboxNetwork, ro
 		return nil, fmt.Errorf("sandbox: model connection: %w", last)
 	}
 	limit := o.maxInflight
-	if limit <= 0 {
+	// A live single-backend run admits requests separately from the HTTP pool.
+	// Named backends keep their own pool limit.
+	if limit <= 0 || (o.maxInflightFile != "" && len(cfg.Backends) == 0) {
 		limit = o.lanes
 	}
 	if limit <= 0 {

@@ -537,7 +537,13 @@ func (a *planAuth) login(ctx context.Context, port int, noBrowser bool) error {
 	}
 	now := time.Now().UTC()
 	cred := planCredential{Sub: sub, Issuer: a.issuer, ClientID: clientID, HostID: host, IDToken: tok.IDToken, AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken, TokenType: tok.TokenType, Expiry: now.Add(time.Duration(tok.ExpiresIn) * time.Second), Scopes: tok.Scope, SavedAt: now}
-	return a.locked(func() error { return a.save(cred) })
+	if err := a.locked(func() error { return a.save(cred) }); err != nil {
+		return err
+	}
+	oneLine := strings.NewReplacer("\r", "\\r", "\n", "\\n")
+	fmt.Fprintf(a.output, "Signed in: plan credentials saved to %s for host %s.\n",
+		oneLine.Replace(filepath.Join(a.dir, "openai-plan.json")), oneLine.Replace(cred.HostID))
+	return nil
 }
 func (a *planAuth) accessToken(ctx context.Context, force bool, stale string) (string, error) {
 	var token string

@@ -11,6 +11,36 @@ import (
 	"testing"
 )
 
+func TestElabRequestCleansWork(t *testing.T) {
+	n := &leanNode{work: t.TempDir(), slots: make(chan struct{}, 1), secret: "test"}
+	for _, tc := range []struct {
+		outcome, output string
+		code            int
+		err             error
+	}{
+		{outcome: "clean"},
+		{outcome: "errors", output: "Check.lean:3:3: error: type mismatch\n", code: 1},
+		{outcome: "infra_error", code: -1, err: context.DeadlineExceeded},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			req := checkRequest{Text: "theorem foo : True := by\n  -- " + tc.outcome + "\n  trivial\n", Decl: "foo"}
+			n.run = func(_ context.Context, work, file string) (string, string, int, error) {
+				text, err := os.ReadFile(file)
+				if filepath.Dir(work) != n.work || file != filepath.Join(work, "Check.lean") || err != nil || string(text) != req.Text {
+					t.Fatalf("missing elab input in %s: %q, %v", work, text, err)
+				}
+				return tc.output, "", tc.code, tc.err
+			}
+			var result elabResult
+			postNodeRequest(t, n, "/elab", req, &result)
+			if result.Outcome != tc.outcome {
+				t.Fatalf("outcome = %q, want %q", result.Outcome, tc.outcome)
+			}
+			assertNoRequestDirs(t, n.work)
+		})
+	}
+}
+
 func TestElabVerdictsAndCache(t *testing.T) {
 	text := "module\npublic import Mathlib\n/-- item source:1 -/\ntheorem foo : True := by\n  sorry\n"
 	for _, tc := range []struct {

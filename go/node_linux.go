@@ -12,7 +12,7 @@ import (
 	"syscall"
 )
 
-func makeLeanRunner(base, env string) (leanRunner, error) {
+func leanJailFromEnv(base, env string) (leanJailConfig, error) {
 	limit := os.Getenv("AGENTOS_LEAN_TIMEOUT")
 	if limit == "" {
 		limit = "150s"
@@ -21,7 +21,7 @@ func makeLeanRunner(base, env string) (leanRunner, error) {
 	if elan == "" {
 		home, err := os.UserHomeDir()
 		if err != nil || home == "" {
-			return nil, fmt.Errorf("set ELAN_HOME to the Lean toolchain directory")
+			return leanJailConfig{}, fmt.Errorf("set ELAN_HOME to the Lean toolchain directory")
 		}
 		elan = filepath.Join(home, ".elan")
 	}
@@ -30,6 +30,19 @@ func makeLeanRunner(base, env string) (leanRunner, error) {
 		extra = strings.Split(paths, ":")
 	}
 	cfg, err := newLeanJailConfig(base, env, elan, extra, limit)
+	if err != nil {
+		return cfg, err
+	}
+	// Linux returns 20 minus the inherited niceness. Keep Lean at least
+	// as nice as both the node and the jail's usual niceness of 10.
+	if priority, err := syscall.Getpriority(syscall.PRIO_PROCESS, 0); err == nil {
+		cfg.niceAdjustment = max(0, priority-10)
+	}
+	return cfg, nil
+}
+
+func makeLeanRunner(base, env string) (leanRunner, error) {
+	cfg, err := leanJailFromEnv(base, env)
 	if err != nil {
 		return nil, err
 	}
@@ -52,17 +65,17 @@ func makeLeanRunner(base, env string) (leanRunner, error) {
 		cmd.Stdout, cmd.Stderr = output, leanStderr{output}
 		err = cmd.Run()
 		if output.exceeded {
-			return output.buf.String(), output.stderr.String(), -1, fmt.Errorf("Lean output exceeded %d bytes", outputLimit)
+			return output.stdout.String(), output.stderr.String(), -1, fmt.Errorf("Lean output exceeded %d bytes", outputLimit)
 		}
 		if ctx.Err() != nil {
-			return output.buf.String(), output.stderr.String(), -1, fmt.Errorf("Lean check interrupted: %w", ctx.Err())
+			return output.stdout.String(), output.stderr.String(), -1, fmt.Errorf("Lean check interrupted: %w", ctx.Err())
 		}
 		if err != nil {
 			if exit, ok := err.(*exec.ExitError); ok {
-				return output.buf.String(), output.stderr.String(), exit.ExitCode(), nil
+				return output.stdout.String(), output.stderr.String(), exit.ExitCode(), nil
 			}
-			return output.buf.String(), output.stderr.String(), -1, err
+			return output.stdout.String(), output.stderr.String(), -1, err
 		}
-		return output.buf.String(), output.stderr.String(), 0, nil
+		return output.stdout.String(), output.stderr.String(), 0, nil
 	}, nil
 }

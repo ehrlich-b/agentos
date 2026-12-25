@@ -14,17 +14,21 @@ import (
 )
 
 type RunSpec struct {
-	Version   int                    `json:"version"`
-	Name      string                 `json:"name"`
-	World     worldSpec              `json:"world"`
-	Tasks     tasksSpec              `json:"tasks"`
-	Prompt    *promptSpec            `json:"prompt,omitempty"`
-	Profiles  map[string]profileSpec `json:"profiles,omitempty"`
-	Verifiers []verifierSpec         `json:"verifiers,omitempty"`
-	Backends  []backendSpec          `json:"backends"`
-	Pool      poolSpec               `json:"pool"`
-	Policy    *policySpec            `json:"policy,omitempty"`
-	Output    *outputSpec            `json:"output,omitempty"`
+	Version        int                    `json:"version"`
+	Name           string                 `json:"name"`
+	World          worldSpec              `json:"world"`
+	Project        *projectSpec           `json:"project,omitempty"`
+	Tasks          tasksSpec              `json:"tasks"`
+	Context        *contextOptions        `json:"context,omitempty"`
+	Prompt         *promptSpec            `json:"prompt,omitempty"`
+	Profiles       map[string]profileSpec `json:"profiles,omitempty"`
+	Verifiers      []verifierSpec         `json:"verifiers,omitempty"`
+	Backends       []backendSpec          `json:"backends"`
+	Pool           poolSpec               `json:"pool"`
+	Policy         *policySpec            `json:"policy,omitempty"`
+	Sudo           *sudoSpec              `json:"sudo,omitempty"`
+	Output         *outputSpec            `json:"output,omitempty"`
+	CommandOptions map[string][]string    `json:"command_options,omitempty"`
 	// Compatibility settings describe legacy invocations that predate profiles.
 	Legacy *legacySpec `json:"legacy,omitempty"`
 }
@@ -32,12 +36,14 @@ type RunSpec struct {
 type worldSpec struct {
 	Image  string `json:"image"`
 	Access string `json:"access"`
+	CWD    string `json:"cwd,omitempty"`
 }
 type tasksSpec struct {
-	File     string `json:"file"`
-	Profile  string `json:"profile"`
-	Attempts int    `json:"attempts"`
-	MaxTurns int    `json:"max_turns,omitempty"`
+	File          string `json:"file"`
+	Profile       string `json:"profile"`
+	Attempts      int    `json:"attempts"`
+	MaxTurns      int    `json:"max_turns,omitempty"`
+	ForkAfterTurn int    `json:"fork_after_turn,omitempty"`
 }
 type promptSpec struct {
 	PreambleFile   string `json:"preamble_file,omitempty"`
@@ -271,11 +277,30 @@ func (s RunSpec) validate() error {
 	if s.Version != 1 || !validTaskID.MatchString(s.Name) {
 		return fmt.Errorf("run spec requires version 1 and a valid name")
 	}
+	if _, err := compileCommandOptionLimits(s.CommandOptions); err != nil {
+		return err
+	}
 	if s.World.Image == "" || (s.World.Access != "read_only" && s.World.Access != "overlay") {
 		return fmt.Errorf("world requires image and access read_only or overlay")
 	}
+	if s.World.CWD != "" && !validAbsoluteWorldPath(s.World.CWD) {
+		return fmt.Errorf("world.cwd must be a clean absolute virtual path")
+	}
+	if s.Sudo != nil {
+		if err := s.Sudo.validate(); err != nil {
+			return err
+		}
+	}
+	if s.Project != nil {
+		if err := s.Project.validate(); err != nil {
+			return err
+		}
+	}
 	if s.Tasks.File == "" || !validProfile(s.Tasks.Profile) || s.Tasks.Attempts < 1 || s.Tasks.MaxTurns < 0 {
 		return fmt.Errorf("tasks requires file, prompt or lean_proof profile, and positive attempts and limits")
+	}
+	if s.Tasks.ForkAfterTurn < 0 {
+		return fmt.Errorf("tasks.fork_after_turn must be nonnegative")
 	}
 	if s.Tasks.Profile == "lean_proof" && s.World.Access != "overlay" {
 		return fmt.Errorf("lean_proof requires world access overlay")
@@ -376,6 +401,11 @@ func (s RunSpec) validate() error {
 			}
 		}
 	}
+	if s.Context != nil {
+		if err := s.Context.validate(); err != nil {
+			return err
+		}
+	}
 	if s.Legacy != nil {
 		if !oneOf(s.Legacy.Mode, "", "generate", "run") {
 			return fmt.Errorf("invalid legacy mode")
@@ -413,7 +443,7 @@ func validExportPath(name string) bool {
 }
 
 func (b backendSpec) validate() error {
-	if !oneOf(b.Provider, "deepseek", "sail", "openai-plan", "openai-compat") || (b.BaseURL != "" && !validSpecURL(b.BaseURL)) || (b.Provider == "openai-compat" && (b.BaseURL == "" || b.Model == "")) || !validReasoningEffort(b.Provider, b.Effort) {
+	if !oneOf(b.Provider, "deepseek", "sail", "openai-plan", "openai-compat", "meta") || (b.BaseURL != "" && !validSpecURL(b.BaseURL)) || (b.Provider == "openai-compat" && (b.BaseURL == "" || b.Model == "")) || (b.Effort != "" && !validReasoningEffort(b.Provider, b.Effort)) {
 		return fmt.Errorf("invalid provider, endpoint, model or effort")
 	}
 	if !oneOf(b.Transport, "", "ws", "websocket", "http") || b.Transport != "" && b.Provider != "openai-plan" || b.Tier != "" && (b.Provider != "sail" || !oneOf(b.Tier, "asap", "balanced", "flex")) {

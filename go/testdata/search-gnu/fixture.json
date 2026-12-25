@@ -1,0 +1,437 @@
+{
+  "dirs": [
+    "empty-directory",
+    "empty-parent/empty-child"
+  ],
+  "files": {
+    "scan/lines.txt": {
+      "data": "first\nalpha\nHIT one\ngamma\ndelta\nepsilon\nzeta\neta\nHIT two\niota\nkappa\n"
+    },
+    "scan/words.txt": {
+      "data": "Alpha\nalpha\nalphabet\nbeta\nalpha alpha\nalpha-beta\nA+B\n@ @\nword @inner\nfoo bar\nfinal"
+    },
+    "scan/literal.txt": {
+      "data": "a.b\naab\n[foo]\n"
+    },
+    "dir/sub/target.txt": {
+      "data": "hello\nPATTERN recursive\nhello\n"
+    },
+    "selection/a.txt": {
+      "data": "MARK included\n"
+    },
+    "selection/b.log": {
+      "data": "MARK excluded\n"
+    },
+    "selection/c.txt": {
+      "data": "MARK excluded by basename\n"
+    },
+    "walk/Dir/Deep/needle.txt": {
+      "data": "longer\n",
+      "seconds": 1767225600,
+      "nanos": 1000
+    },
+    "empty-file": {
+      "data": ""
+    },
+    "reference": {
+      "data": "timestamp reference\n"
+    },
+    "pruning/skip/hidden": {
+      "data": "should not appear\n"
+    },
+    "pruning/keep/shown": {
+      "data": "shown\n"
+    },
+    "paths/a space\nfile": {
+      "data": "special\n"
+    },
+    "diff/old": {
+      "data": "drop\ncommon A\nstart red\ncommon B\n1\n2\n3\n4\n5\n6\n7\n8\n9\nend old",
+      "seconds": 1767225600
+    },
+    "diff/new": {
+      "data": "common A\nstart blue\ncommon B\ninsert\n1\n2\n3\n4\n5\n6\n7\n8\n9\nend new\n",
+      "seconds": 1767225601
+    },
+    "diff/one": {
+      "data": "new line\n"
+    },
+    "diff/with space": {
+      "data": "a\n"
+    }
+  },
+  "cases": [
+    {
+      "id": "grep-context-before-after",
+      "command": "grep -n -A1 -B1 HIT scan/lines.txt"
+    },
+    {
+      "id": "grep-context-both",
+      "command": "grep -C2 HIT scan/lines.txt"
+    },
+    {
+      "id": "grep-context-merged",
+      "command": "grep -nC3 HIT scan/lines.txt"
+    },
+    {
+      "id": "grep-context-max-count",
+      "command": "grep -Hnm1 -C1 HIT scan/lines.txt"
+    },
+    {
+      "id": "grep-context-max-and-files",
+      "command": "grep -Hnm1 -C1 MARK selection/a.txt selection/b.log"
+    },
+    {
+      "id": "grep-context-across-files",
+      "command": "grep -A0 MARK selection/a.txt selection/b.log"
+    },
+    {
+      "id": "grep-recursive-dot",
+      "command": "grep -rn PATTERN ."
+    },
+    {
+      "id": "grep-recursive-dir",
+      "command": "grep -rn PATTERN dir"
+    },
+    {
+      "id": "grep-recursive-explicit-dot",
+      "command": "grep -rn PATTERN ./dir/"
+    },
+    {
+      "id": "grep-recursive-default-dot",
+      "command": "grep -rn PATTERN"
+    },
+    {
+      "id": "grep-only-matching",
+      "command": "grep -no alpha scan/words.txt"
+    },
+    {
+      "id": "grep-only-matching-longest",
+      "command": "grep -Eo 'alpha|alphabet' scan/words.txt"
+    },
+    {
+      "id": "grep-count",
+      "command": "grep -c alpha scan/words.txt scan/literal.txt"
+    },
+    {
+      "id": "grep-list",
+      "command": "grep -l alpha scan/words.txt scan/literal.txt"
+    },
+    {
+      "id": "grep-list-without",
+      "command": "grep -L alpha scan/words.txt scan/literal.txt"
+    },
+    {
+      "id": "grep-list-without-status",
+      "command": "grep -L unreachable scan/words.txt scan/literal.txt"
+    },
+    {
+      "id": "grep-word",
+      "command": "grep -w alpha scan/words.txt"
+    },
+    {
+      "id": "grep-word-nonword",
+      "command": "grep -Fow @ scan/words.txt"
+    },
+    {
+      "id": "grep-line",
+      "command": "grep -x alpha scan/words.txt"
+    },
+    {
+      "id": "grep-ignore-case",
+      "command": "grep -i alpha scan/words.txt"
+    },
+    {
+      "id": "grep-invert",
+      "command": "grep -v -w alpha scan/words.txt"
+    },
+    {
+      "id": "grep-ere",
+      "command": "grep -E '^(Alpha|beta)$' scan/words.txt"
+    },
+    {
+      "id": "grep-bre",
+      "command": "grep '^\\(Alpha\\|beta\\)$' scan/words.txt"
+    },
+    {
+      "id": "grep-fixed",
+      "command": "grep -F 'a.b' scan/literal.txt"
+    },
+    {
+      "id": "grep-multiple-patterns",
+      "command": "grep -e '^beta$' -eA+B scan/words.txt"
+    },
+    {
+      "id": "grep-newline-patterns",
+      "command": "printf 'a\\nb\\nc\\n' | grep -e $'a\\nc'"
+    },
+    {
+      "id": "grep-hide-filenames",
+      "command": "grep -h MARK selection/a.txt selection/b.log"
+    },
+    {
+      "id": "grep-show-filename",
+      "command": "grep -H -n alpha scan/words.txt"
+    },
+    {
+      "id": "grep-show-stdin-filename",
+      "command": "grep -H alpha < scan/words.txt"
+    },
+    {
+      "id": "grep-max",
+      "command": "grep -m 1 alpha scan/words.txt scan/literal.txt"
+    },
+    {
+      "id": "grep-max-zero",
+      "command": "grep -m0 x missing"
+    },
+    {
+      "id": "grep-include",
+      "command": "grep -r --include='*.txt' --exclude=c.txt MARK selection"
+    },
+    {
+      "id": "grep-exclude",
+      "command": "grep -r --exclude '*.log' --exclude c.txt MARK selection"
+    },
+    {
+      "id": "grep-filter-last-match",
+      "command": "grep -r --exclude='*' --include=a.txt MARK selection"
+    },
+    {
+      "id": "grep-quiet-zero",
+      "command": "grep -q alpha scan/words.txt missing"
+    },
+    {
+      "id": "grep-quiet-match-after-error",
+      "command": "grep -q alpha missing scan/words.txt"
+    },
+    {
+      "id": "grep-quiet-one",
+      "command": "grep -q nope scan/words.txt"
+    },
+    {
+      "id": "grep-quiet-two",
+      "command": "grep -q nope scan/words.txt missing"
+    },
+    {
+      "id": "grep-binary",
+      "command": "printf 'a\\0b\\n' > diff/binary; grep a diff/binary"
+    },
+    {
+      "id": "find-name",
+      "command": "find walk -name '*.txt'"
+    },
+    {
+      "id": "find-iname",
+      "command": "find walk -iname dir"
+    },
+    {
+      "id": "find-path",
+      "command": "find walk -path 'walk/*/needle.txt'"
+    },
+    {
+      "id": "find-type-depth",
+      "command": "find walk -mindepth 1 -maxdepth 2 -type d"
+    },
+    {
+      "id": "find-newer",
+      "command": "find walk reference -type f -newer reference"
+    },
+    {
+      "id": "find-empty",
+      "command": "find empty-directory empty-file reference -empty"
+    },
+    {
+      "id": "find-size",
+      "command": "find walk reference empty-file -type f -size +6c -size -10c -size 1b"
+    },
+    {
+      "id": "find-prune",
+      "command": "find pruning/skip pruning/keep -name skip -prune -o -type f -print"
+    },
+    {
+      "id": "find-group",
+      "command": "find walk \\( -name Dir -o -name Deep \\) -a ! -type f"
+    },
+    {
+      "id": "find-print0",
+      "command": "find paths -type f -print0"
+    },
+    {
+      "id": "find-exec-each",
+      "command": "find paths reference -type f -exec printf '<%s>\\n' '{}' \\;"
+    },
+    {
+      "id": "find-exec-batch",
+      "command": "find paths reference -type f -exec printf '<%s>\\n' '{}' +"
+    },
+    {
+      "id": "find-exec-batch-once",
+      "command": "find paths reference -type f -exec echo files: '{}' +"
+    },
+    {
+      "id": "find-exec-virtual",
+      "command": "find walk -type f -exec grep -H longer '{}' \\;"
+    },
+    {
+      "id": "find-exec-each-status",
+      "command": "find reference -exec false '{}' \\;"
+    },
+    {
+      "id": "find-exec-batch-status",
+      "command": "find reference -exec false '{}' +"
+    },
+    {
+      "id": "find-missing",
+      "command": "find absent -print"
+    },
+    {
+      "id": "xargs-n-short",
+      "command": "printf 'a b c\\n' | xargs -n1 echo row:"
+    },
+    {
+      "id": "xargs-n-separated",
+      "command": "printf 'a b c d e\\n' | xargs -n 2 echo row:"
+    },
+    {
+      "id": "xargs-replace",
+      "command": "printf '%s\\n' 'two words' '  left  ' '' 'last' | xargs -I '{}' printf '<%s>\\n' '{}'"
+    },
+    {
+      "id": "xargs-replace-attached",
+      "command": "printf '%s\\n' 'two words' last | xargs -I{} echo 'key={}' '{}'"
+    },
+    {
+      "id": "xargs-nul",
+      "command": "find paths -type f -print0 | xargs -0 cat"
+    },
+    {
+      "id": "xargs-nul-batches",
+      "command": "printf 'a b\\0c\\nd\\0\\0' | xargs -0n1 printf '<%s>\\n'"
+    },
+    {
+      "id": "xargs-no-run",
+      "command": "printf '  \\n' | xargs -r echo never"
+    },
+    {
+      "id": "xargs-run-empty",
+      "command": "printf '' | xargs echo once"
+    },
+    {
+      "id": "xargs-quotes",
+      "command": "printf '%s\\n' '\"a b\" c\\ d' | xargs -n1 printf '<%s>\\n'"
+    },
+    {
+      "id": "xargs-child-status",
+      "command": "printf 'a b\\n' | xargs -n1 false"
+    },
+    {
+      "id": "diff-normal",
+      "command": "diff diff/old diff/new"
+    },
+    {
+      "id": "diff-unified",
+      "command": "diff -u diff/old diff/new"
+    },
+    {
+      "id": "diff-add-empty",
+      "command": "diff -u empty-file diff/one"
+    },
+    {
+      "id": "diff-delete",
+      "command": "diff diff/one empty-file"
+    },
+    {
+      "id": "diff-space-label",
+      "command": "diff -u 'diff/with space' diff/one"
+    },
+    {
+      "id": "diff-quiet",
+      "command": "diff -q diff/old diff/new"
+    },
+    {
+      "id": "diff-quiet-same",
+      "command": "diff -q diff/old diff/old"
+    },
+    {
+      "id": "diff-quiet-missing",
+      "command": "diff -q diff/missing diff/missing2"
+    },
+    {
+      "id": "diff-binary",
+      "command": "printf 'a\\0b\\n' > diff/binary; diff diff/binary diff/old"
+    },
+    {
+      "id": "find-prune-nested",
+      "command": "find pruning -path pruning/skip -prune -o -type f -print"
+    },
+    {
+      "id": "diff-style-conflict",
+      "command": "diff -u --normal diff/old diff/new"
+    },
+    {
+      "id": "find-exec-missing-command",
+      "command": "find reference -exec agentos-unknown-command {} \\;"
+    },
+    {
+      "id": "xargs-missing-command",
+      "command": "printf x | xargs agentos-unknown-command"
+    },
+    {
+      "id": "grep-explicit-context",
+      "command": "grep -A2 -B1 -C1 HIT scan/lines.txt"
+    },
+    {
+      "id": "grep-context-last-default",
+      "command": "grep -C2 -A1 -C0 HIT scan/lines.txt"
+    },
+    {
+      "id": "grep-conflicting-matchers",
+      "command": "grep -F -E HIT scan/lines.txt"
+    },
+    {
+      "id": "grep-repeated-matcher",
+      "command": "grep -E --extended-regexp HIT scan/lines.txt"
+    },
+    {
+      "id": "find-empty-archived-child",
+      "command": "find empty-parent -empty"
+    },
+    {
+      "id": "find-exec-missing-path",
+      "command": "find reference -exec /missing/grep -H timestamp '{}' \\;"
+    },
+    {
+      "id": "find-exec-batch-missing-path",
+      "command": "find reference -exec /missing/grep -H timestamp '{}' +"
+    },
+    {
+      "id": "find-exec-nested-search",
+      "command": "find reference -exec sh -c 'find scan/lines.txt -exec grep HIT \\{\\} \\;' \\;"
+    },
+    {
+      "id": "xargs-missing-path",
+      "command": "printf 'reference\\n' | xargs -I '{}' /missing/grep -H timestamp '{}'"
+    },
+    {
+      "id": "xargs-missing-path-component",
+      "command": "printf 'reference\\n' | xargs -I '{}' /missing/../bin/grep -H timestamp '{}'"
+    },
+    {
+      "id": "xargs-nonexecutable-path",
+      "command": "printf 'reference\\n' | xargs -I '{}' ./reference '{}'"
+    },
+    {
+      "id": "xargs-installed-path",
+      "command": "printf 'reference\\n' | xargs -I '{}' /bin/grep -H timestamp '{}'"
+    },
+    {
+      "id": "xargs-replace-child-exit-126",
+      "command": "printf 'a\\nb\\n' | xargs -I '{}' sh -c 'echo \"{}\"; exit 126'"
+    },
+    {
+      "id": "xargs-replace-child-exit-127",
+      "command": "printf 'a\\nb\\n' | xargs -I '{}' sh -c 'echo \"{}\"; exit 127'"
+    }
+  ]
+}

@@ -2,15 +2,18 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 )
 
 type reportTask struct {
@@ -82,35 +85,39 @@ func printBackendReports(w io.Writer, backends map[string]backendReport) {
 }
 
 type runReport struct {
-	BillingTotals         map[string]float64       `json:"billing_totals_usd,omitempty"`
-	Verdicts              map[string]int           `json:"verdict_kinds,omitempty"`
-	Backends              map[string]backendReport `json:"backends,omitempty"`
-	Reconciliation        reconciliation           `json:"reconciliation"`
-	Run                   string                   `json:"run"`
-	Accepted              int                      `json:"accepted"`
-	Total                 int                      `json:"total"`
-	Spent                 float64                  `json:"spent"`
-	CacheHitPercent       float64                  `json:"cache_hit_percent"`
-	Connections           int                      `json:"connections"`
-	Retries               map[string]int           `json:"retries_by_reason"`
-	Tools                 map[string]int           `json:"tool_mix"`
-	Failures              map[string]int           `json:"failure_classes"`
-	LeanOutcomes          map[string]int           `json:"lean_outcomes"`
-	LeanClientMS          map[string]float64       `json:"lean_client_ms"`
-	LeanNodeMS            map[string]float64       `json:"lean_node_ms"`
-	Census                map[string]int           `json:"census_top_20"`
-	Tasks                 []reportTask             `json:"tasks_by_wall_time"`
-	BoxUSD                *float64                 `json:"box_usd,omitempty"`
-	DeepSeekEquivalentUSD *float64                 `json:"deepseek_equivalent_usd,omitempty"`
-	StopReason            string                   `json:"stop_reason"`
-	CheckMode             string                   `json:"check_mode"`
-	Sessions              int                      `json:"sessions"`
-	Tokens                int64                    `json:"tokens"`
-	ReviewerTokens        int64                    `json:"reviewer_tokens"`
-	ReviewerEquivalentUSD float64                  `json:"reviewer_deepseek_equivalent_usd"`
-	AcceptedPerDollar     *float64                 `json:"accepted_per_dollar"`
-	AcceptedPerSession    *float64                 `json:"accepted_per_session"`
-	TokensPerAccept       *float64                 `json:"tokens_per_accept"`
+	BillingTotals          map[string]float64       `json:"billing_totals_usd,omitempty"`
+	Verdicts               map[string]int           `json:"verdict_kinds,omitempty"`
+	Backends               map[string]backendReport `json:"backends,omitempty"`
+	Reconciliation         reconciliation           `json:"reconciliation"`
+	Run                    string                   `json:"run"`
+	Mode                   string                   `json:"mode"`
+	Accepted               int                      `json:"accepted"`
+	InfraErrors            int                      `json:"infra_error"`
+	Total                  int                      `json:"total"`
+	Spent                  float64                  `json:"spent"`
+	CacheHitPercent        float64                  `json:"cache_hit_percent"`
+	Connections            int                      `json:"connections"`
+	Retries                map[string]int           `json:"retries_by_reason"`
+	Tools                  map[string]int           `json:"tool_mix"`
+	Failures               map[string]int           `json:"failure_classes"`
+	LeanOutcomes           map[string]int           `json:"lean_outcomes"`
+	LeanClientMS           map[string]float64       `json:"lean_client_ms"`
+	LeanNodeMS             map[string]float64       `json:"lean_node_ms"`
+	Census                 map[string]int           `json:"census_top_20"`
+	Tasks                  []reportTask             `json:"tasks_by_wall_time"`
+	SudoRequests           []sudoReport             `json:"sudo_requests,omitempty"`
+	BoxUSD                 *float64                 `json:"box_usd,omitempty"`
+	DeepSeekEquivalentUSD  *float64                 `json:"deepseek_equivalent_usd,omitempty"`
+	StopReason             string                   `json:"stop_reason"`
+	CheckMode              string                   `json:"check_mode"`
+	Sessions               int                      `json:"sessions"`
+	Tokens                 int64                    `json:"tokens"`
+	ReviewerTokens         int64                    `json:"reviewer_tokens"`
+	ReviewerEquivalentUSD  float64                  `json:"reviewer_deepseek_equivalent_usd"`
+	AcceptedPerDollar      *float64                 `json:"accepted_per_dollar"`
+	CostPerAcceptedProblem *float64                 `json:"cost_per_accepted_problem,omitempty"`
+	AcceptedPerSession     *float64                 `json:"accepted_per_session"`
+	TokensPerAccept        *float64                 `json:"tokens_per_accept"`
 }
 
 func num(v any) float64 { f, _ := v.(float64); return f }
@@ -151,6 +158,19 @@ func readReport(dir string) (runReport, error) {
 	var hasSpec bool
 	answerExport := "answers.jsonl"
 	acceptedVerdicts := map[string]string{}
+	feedExports := map[string]bool{}
+	verdictFor := func(id string) string {
+		if verdict := acceptedVerdicts[id]; verdict != "" {
+			return verdict
+		}
+		if r.CheckMode == "lean" {
+			if feedExports[id] {
+				return "feed_exported"
+			}
+			return "unknown"
+		}
+		return "unverified"
+	}
 	finishedAttempts := map[resumeKey]bool{}
 	backendStats := map[string]*backendReportStats{}
 	lastBackend := map[string]string{}
@@ -170,8 +190,15 @@ func readReport(dir string) (runReport, error) {
 		}
 		return name
 	}
+	generatedItems := map[string]reportTask{}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 4096), 16<<20)
+	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if atEOF && r.Mode == "generate" && !bytes.ContainsRune(data, '\n') {
+			return 0, nil, nil
+		}
+		return bufio.ScanLines(data, atEOF)
+	})
 	for sc.Scan() {
 		var v map[string]any
 		if e := json.Unmarshal(sc.Bytes(), &v); e != nil {
@@ -192,13 +219,23 @@ func readReport(dir string) (runReport, error) {
 		}
 		switch str(v["event"]) {
 		case "run_resume":
+			if r.Mode == "generate" {
+				r.StopReason = ""
+				break
+			}
 			// The resumed process writes a fresh aggregate for each task.
 			r.Tasks = nil
 			r.Accepted = 0
 			r.Failures = map[string]int{}
 		case "run_start":
+			feedExports = map[string]bool{}
+			acceptedVerdicts = map[string]string{}
 			r = reset()
 			r.Run = str(v["run"])
+			r.Mode = str(v["mode"])
+			if r.Mode == "" {
+				r.Mode = "run"
+			}
 			r.Total = int(num(v["task_count"]))
 			hasSpec = v["input_digests"] != nil
 			if name := str(v["answer_export"]); name != "" && validExportPath(name) {
@@ -232,7 +269,9 @@ func readReport(dir string) (runReport, error) {
 			clientTimes = nil
 			nodeTimes = nil
 		case "run_end":
-			r.Spent = num(v["spent"])
+			if r.Mode != "generate" {
+				r.Spent = num(v["spent"])
+			}
 			r.StopReason = str(v["stop_reason"])
 			if costs, ok := v["rentals_usd"].(map[string]any); ok {
 				rentals = costs
@@ -304,31 +343,48 @@ func readReport(dir string) (runReport, error) {
 				return r, fmt.Errorf("task attempt ended without start: %+v", key)
 			}
 			delete(activeAttempts, key)
-			if str(v["event"]) == "attempt_interrupted" {
+			outcome := str(v["outcome"])
+			if str(v["event"]) == "attempt_interrupted" || v["recoverable"] == true || (r.Mode == "generate" && !generateItemComplete(outcome)) {
 				r.Reconciliation.AttemptsInterrupted++
 				break
 			}
 			finishedAttempts[key] = true
+			if outcome == "infra_error" {
+				r.InfraErrors++
+			}
 			b := backendBucket(backendName(v), str(v["provider"]), str(v["model"]))
 			if isDuplicateID(key.task) {
 				if b.Duplicates == nil {
 					b.Duplicates = map[string]int{}
 				}
-				b.Duplicates[str(v["outcome"])]++
+				b.Duplicates[outcome]++
 				r.Reconciliation.AttemptsFinished++
 				r.Sessions++
 				break
 			}
 			b.turns = append(b.turns, num(v["turns"]))
 			b.attemptTimes = append(b.attemptTimes, num(v["wall_ms"]))
-			if str(v["outcome"]) == "accepted" {
+			if outcome == "accepted" {
 				acceptedBackend[key.task] = backendName(v)
 				acceptedVerdicts[key.task] = str(v["verdict"])
-			} else {
-				b.Rejections[str(v["outcome"])]++
+			} else if outcome != "infra_error" {
+				b.Rejections[outcome]++
 			}
 			r.Reconciliation.AttemptsFinished++
 			r.Sessions++
+			if r.Mode == "generate" {
+				// The terminal attempt record survives a crash before task_end.
+				generatedItems[key.task] = reportTask{Task: key.task, Outcome: outcome, Cost: num(v["cost"]), WallMS: num(v["wall_ms"]), Attempts: 1, Turns: int(num(v["turns"]))}
+			}
+		case "packet_conflict":
+			delete(acceptedBackend, str(v["task"]))
+			delete(acceptedVerdicts, str(v["task"]))
+		case "packet_recovered":
+			id := str(v["task"])
+			acceptedBackend[id] = lastBackend[id]
+			acceptedVerdicts[id] = "kernel_checked"
+		case "feed_export":
+			feedExports[str(v["task"])] = true
 		case "verifier":
 			if verdict, ok := v["verdict"].(map[string]any); ok {
 				b := backendBucket(backendName(v), str(v["provider"]), str(v["model"]))
@@ -354,6 +410,9 @@ func readReport(dir string) (runReport, error) {
 			}
 			if ttft, ok := v["first_token_ms"].(float64); ok && ttft >= 0 {
 				b.ttfts = append(b.ttfts, ttft)
+			}
+			if r.Mode == "generate" {
+				r.Spent += num(v["cost"])
 			}
 			r.Reconciliation.Requests++
 			if _, failed := v["error"]; failed {
@@ -402,16 +461,29 @@ func readReport(dir string) (runReport, error) {
 					r.Census[str(word)]++
 				}
 			}
+		case "skipped_node":
+			if r.Mode == "generate" {
+				id := str(v["node_id"])
+				generatedItems[id] = reportTask{Task: id, Outcome: "skipped_" + str(v["reason"])}
+			}
 		case "task_end":
 			t := reportTask{Task: str(v["task"]), Outcome: str(v["outcome"]), Cost: num(v["cost"]), WallMS: num(v["wall_ms"]), Attempts: int(num(v["attempts_used"])), Turns: int(num(v["turns"])), LastLeanOutcome: str(v["last_lean_outcome"])}
+			if r.Mode == "generate" {
+				generatedItems[t.Task] = t
+				break
+			}
 			r.Tasks = append(r.Tasks, t)
 			if t.Outcome == "accepted" {
-				r.Accepted++
-				if hasSpec && acceptedBackend[t.Task] == "" && lastBackend[t.Task] != "" {
-					acceptedBackend[t.Task] = lastBackend[t.Task]
+				if acceptedVerdicts[t.Task] == "" && str(v["verdict"]) != "" {
 					acceptedVerdicts[t.Task] = str(v["verdict"])
 				}
-			} else {
+				r.Accepted++
+				// A resumed task can accept a durable feed without an attempt_end.
+				if acceptedBackend[t.Task] == "" && lastBackend[t.Task] != "" &&
+					(hasSpec || verdictFor(t.Task) == "feed_exported") {
+					acceptedBackend[t.Task] = lastBackend[t.Task]
+				}
+			} else if t.Outcome != "infra_error" {
 				r.Failures[t.Outcome]++
 			}
 		}
@@ -445,15 +517,14 @@ func readReport(dir string) (runReport, error) {
 	for i := range r.Tasks {
 		t := &r.Tasks[i]
 		if _, accepted := answers[t.Task]; accepted && t.Outcome != "accepted" {
-			r.Failures[t.Outcome]--
+			if t.Outcome != "infra_error" {
+				r.Failures[t.Outcome]--
+			}
 			t.Outcome = "accepted"
 			r.Accepted++
 		}
 		if t.Outcome == "accepted" {
-			t.Verdict = acceptedVerdicts[t.Task]
-			if t.Verdict == "" && r.CheckMode == "lean" {
-				t.Verdict = "kernel_checked"
-			}
+			t.Verdict = verdictFor(t.Task)
 		}
 		delete(answers, t.Task)
 	}
@@ -462,7 +533,37 @@ func readReport(dir string) (runReport, error) {
 		r.Tasks = append(r.Tasks, reportTask{Task: answer.ID, Outcome: "accepted", Turns: answer.Turns, Attempts: 1, Cost: answer.APIEquivalentUSD, Verdict: acceptedVerdicts[answer.ID]})
 		r.Accepted++
 	}
-	if r.CheckMode == "review" {
+	if r.Mode == "generate" {
+		f, err := os.Open(filepath.Join(dir, "tasks-gen.jsonl"))
+		if err != nil {
+			return r, err
+		}
+		err = visitGeneratedJSONL(f, false, func(line []byte) error {
+			var row struct{ ID string }
+			if err := json.Unmarshal(line, &row); err != nil {
+				return err
+			}
+			if row.ID == "" {
+				return fmt.Errorf("generated problem missing id")
+			}
+			r.Accepted++
+			return nil
+		})
+		f.Close()
+		if err != nil {
+			return r, fmt.Errorf("read tasks-gen.jsonl: %w", err)
+		}
+		for _, t := range generatedItems {
+			r.Tasks = append(r.Tasks, t)
+			if t.Outcome != "finished" && !strings.HasPrefix(t.Outcome, "skipped_") {
+				r.Failures[t.Outcome]++
+			}
+		}
+		if r.Accepted > 0 {
+			cost := r.Spent / float64(r.Accepted)
+			r.CostPerAcceptedProblem = &cost
+		}
+	} else if r.CheckMode == "review" {
 		for i := range r.Tasks {
 			if r.Tasks[i].Outcome == "accepted" {
 				continue
@@ -488,13 +589,7 @@ func readReport(dir string) (runReport, error) {
 	for id, name := range acceptedBackend {
 		if b := backendStats[name]; b != nil {
 			b.Accepted++
-			kind := acceptedVerdicts[id]
-			if kind == "" && r.CheckMode == "lean" {
-				kind = "kernel_checked"
-			}
-			if kind == "" {
-				kind = "unverified"
-			}
+			kind := verdictFor(id)
 			b.Verdicts[kind]++
 			r.Verdicts[kind]++
 		}
@@ -578,7 +673,12 @@ func readReport(dir string) (runReport, error) {
 	r.Connections = len(connections)
 	r.LeanClientMS = percentile(clientTimes)
 	r.LeanNodeMS = percentile(nodeTimes)
-	sort.Slice(r.Tasks, func(i, j int) bool { return r.Tasks[i].WallMS > r.Tasks[j].WallMS })
+	sort.Slice(r.Tasks, func(i, j int) bool {
+		if r.Tasks[i].WallMS == r.Tasks[j].WallMS {
+			return r.Tasks[i].Task < r.Tasks[j].Task
+		}
+		return r.Tasks[i].WallMS > r.Tasks[j].WallMS
+	})
 	type pair struct {
 		k string
 		n int
@@ -600,16 +700,190 @@ func readReport(dir string) (runReport, error) {
 		}
 		r.Census[p.k] = p.n
 	}
+	r.SudoRequests, e = readSudoReports(dir)
+	return r, e
+}
+
+type comparison struct {
+	Matched      int      `json:"matched"`
+	PriorCaps    int      `json:"prior_cap_count"`
+	RepeatIDs    []string `json:"repeat_ids"`
+	RepeatCount  int      `json:"repeat_count"`
+	RepeatTurns  int      `json:"repeat_turns"`
+	CurrentTurns int      `json:"current_turns"`
+	Share        *float64 `json:"share_pct"`
+	NewWins      int      `json:"new_wins"`
+	PreviousOnly []string `json:"previous_only"`
+	CurrentOnly  []string `json:"current_only"`
+	Gaps         []string `json:"gaps"`
+}
+type comparisonRun struct {
+	rows        map[string]reportTask
+	gaps        []string
+	mode, check string
+	ended       bool
+	count       int
+	pending     map[resumeKey]bool
+}
+
+func readComparison(dir string) (comparisonRun, error) {
+	r := comparisonRun{rows: map[string]reportTask{}, pending: map[resumeKey]bool{}, count: -1}
+	f, err := os.Open(filepath.Join(dir, "journal.jsonl"))
+	if err != nil {
+		return r, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 4096), 16<<20)
+	for sc.Scan() {
+		var v map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &v); err != nil {
+			return r, err
+		}
+		switch str(v["event"]) {
+		case "run_start":
+			r.mode = str(v["mode"])
+			if r.mode == "" {
+				r.mode = "run"
+			}
+			if flags, ok := v["flags"].(map[string]any); ok {
+				r.check = str(flags["check_mode"])
+			}
+			if r.check == "" {
+				r.check = "lean"
+			}
+		case "run_resume":
+			r.rows = map[string]reportTask{}
+			r.gaps = nil
+			r.ended = false
+			r.count = -1
+		case "task_end":
+			id := str(v["task"])
+			if _, ok := r.rows[id]; ok || id == "" {
+				r.gaps = append(r.gaps, "duplicate IDs: "+id)
+			}
+			turns, ok := v["turns"].(float64)
+			if !ok || turns < 0 || math.Trunc(turns) != turns {
+				r.gaps = append(r.gaps, "missing turns: "+id)
+			}
+			r.rows[id] = reportTask{Task: id, Outcome: str(v["outcome"]), Turns: int(turns)}
+		case "run_end":
+			r.ended = true
+			if n, ok := v["task_count"].(float64); ok && n >= 0 && math.Trunc(n) == n {
+				r.count = int(n)
+			} else {
+				r.count = -1
+			}
+		case "attempt_start":
+			r.pending[resumeKey{str(v["task"]), int(num(v["attempt"]))}] = true
+		case "attempt_end", "attempt_interrupted":
+			delete(r.pending, resumeKey{str(v["task"]), int(num(v["attempt"]))})
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return r, err
+	}
+	if r.mode != "run" || r.check != "lean" {
+		return r, fmt.Errorf("comparison requires Lean-mode run journals")
+	}
+	if !r.ended {
+		r.gaps = append(r.gaps, "missing run_end since resume")
+	}
+	if r.count != len(r.rows) {
+		r.gaps = append(r.gaps, "bad final task_count")
+	}
+	if len(r.pending) > 0 {
+		r.gaps = append(r.gaps, "pending attempts")
+	}
 	return r, nil
+}
+func compareReports(oldDir, newDir string) (comparison, error) {
+	c := comparison{RepeatIDs: []string{}, PreviousOnly: []string{}, CurrentOnly: []string{}, Gaps: []string{}}
+	old, err := readComparison(oldDir)
+	if err != nil {
+		return c, err
+	}
+	cur, err := readComparison(newDir)
+	if err != nil {
+		return c, err
+	}
+	for _, g := range old.gaps {
+		c.Gaps = append(c.Gaps, "previous: "+g)
+	}
+	for _, g := range cur.gaps {
+		c.Gaps = append(c.Gaps, "current: "+g)
+	}
+	for id, a := range old.rows {
+		if a.Outcome == "turn_limit" {
+			c.PriorCaps++
+		}
+		b, ok := cur.rows[id]
+		if !ok {
+			c.PreviousOnly = append(c.PreviousOnly, id)
+			continue
+		}
+		c.Matched++
+		if a.Outcome == "turn_limit" && b.Outcome == "turn_limit" {
+			c.RepeatIDs = append(c.RepeatIDs, id)
+			c.RepeatTurns += b.Turns
+		}
+		if a.Outcome != "accepted" && b.Outcome == "accepted" {
+			c.NewWins++
+		}
+	}
+	for id, b := range cur.rows {
+		c.CurrentTurns += b.Turns
+		if _, ok := old.rows[id]; !ok {
+			c.CurrentOnly = append(c.CurrentOnly, id)
+		}
+	}
+	sort.Strings(c.RepeatIDs)
+	sort.Strings(c.PreviousOnly)
+	sort.Strings(c.CurrentOnly)
+	c.RepeatCount = len(c.RepeatIDs)
+	if len(c.PreviousOnly)+len(c.CurrentOnly) > 0 {
+		c.Gaps = append(c.Gaps, "mismatched task sets")
+	}
+	if c.CurrentTurns == 0 {
+		c.Gaps = append(c.Gaps, "zero denominator")
+	}
+	if len(c.Gaps) == 0 {
+		v := math.Round(1000*float64(c.RepeatTurns)/float64(c.CurrentTurns)) / 10
+		c.Share = &v
+	}
+	return c, nil
 }
 func reportCommand(args []string, w io.Writer) error {
 	f := flag.NewFlagSet("report", flag.ContinueOnError)
 	asJSON := f.Bool("json", false, "JSON output")
+	compare := f.Bool("compare", false, "compare two runs")
 	if len(args) > 0 && args[0] != "--json" && len(args) > 1 && args[1] == "--json" {
 		args = []string{"--json", args[0]}
 	}
 	if e := f.Parse(args); e != nil {
 		return e
+	}
+	if *compare {
+		if f.NArg() != 2 {
+			return fmt.Errorf("report --compare requires PREVIOUS CURRENT")
+		}
+		c, err := compareReports(f.Arg(0), f.Arg(1))
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			enc := json.NewEncoder(w)
+			enc.SetIndent("", "  ")
+			return enc.Encode(struct {
+				Comparison comparison `json:"comparison"`
+			}{c})
+		}
+		share := "n/a"
+		if c.Share != nil {
+			share = fmt.Sprintf("%.1f%%", *c.Share)
+		}
+		fmt.Fprintf(w, "Matched %d; prior caps %d; repeat IDs %v; repeat count %d; repeat turns %d; current turns %d; share %s; new wins %d; previous only %v; current only %v; gaps %v\n", c.Matched, c.PriorCaps, c.RepeatIDs, c.RepeatCount, c.RepeatTurns, c.CurrentTurns, share, c.NewWins, c.PreviousOnly, c.CurrentOnly, c.Gaps)
+		return nil
 	}
 	if f.NArg() != 1 {
 		return fmt.Errorf("report requires RUN_DIR")
@@ -623,13 +897,25 @@ func reportCommand(args []string, w io.Writer) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(r)
 	}
-	fmt.Fprintf(w, "Run %s: accepted %d/%d, $%.6f, stop %s\nCache hit %.1f%%; connections %d\nRetries by reason: %v\nTool mix: %v\nFailure classes: %v\nLean outcomes: %v\nLean client ms: %v; node ms: %v\nCensus top 20: %v\nTasks by wall time:\n  Task  Outcome  Attempts  Turns  Cost  Last Lean outcome  Wall time  Verdict\n", r.Run, r.Accepted, r.Total, r.Spent, r.StopReason, r.CacheHitPercent, r.Connections, r.Retries, r.Tools, r.Failures, r.LeanOutcomes, r.LeanClientMS, r.LeanNodeMS, r.Census)
+	if r.Mode == "generate" {
+		fmt.Fprintf(w, "Generate %s: accepted %d problems across %d items, $%.6f, stop %s\n", r.Run, r.Accepted, r.Total, r.Spent, r.StopReason)
+	} else {
+		fmt.Fprintf(w, "Run %s: accepted %d/%d, infra_error %d, $%.6f, stop %s\n", r.Run, r.Accepted, r.Total, r.InfraErrors, r.Spent, r.StopReason)
+	}
+	fmt.Fprintf(w, "Cache hit %.1f%%; connections %d\nRetries by reason: %v\nTool mix: %v\nFailure classes: %v\nLean outcomes: %v\nLean client ms: %v; node ms: %v\nCensus top 20: %v\nTasks by wall time:\n  Task  Outcome  Attempts  Turns  Cost  Last Lean outcome  Wall time  Verdict\n", r.CacheHitPercent, r.Connections, r.Retries, r.Tools, r.Failures, r.LeanOutcomes, r.LeanClientMS, r.LeanNodeMS, r.Census)
 	printReconciliation(w, r.Reconciliation)
 	printBackendReports(w, r.Backends)
 	if len(r.BillingTotals) > 0 {
 		fmt.Fprintf(w, "Billing USD by basis %v\n", r.BillingTotals)
 	}
-	fmt.Fprintf(w, "Mode %s; sessions %d; tokens %d (reviewer %d, DeepSeek-equivalent $%.6f)\n", r.CheckMode, r.Sessions, r.Tokens, r.ReviewerTokens, r.ReviewerEquivalentUSD)
+	mode := r.CheckMode
+	if r.Mode == "generate" {
+		mode = r.Mode
+	}
+	fmt.Fprintf(w, "Mode %s; sessions %d; tokens %d (reviewer %d, DeepSeek-equivalent $%.6f)\n", mode, r.Sessions, r.Tokens, r.ReviewerTokens, r.ReviewerEquivalentUSD)
+	if r.CostPerAcceptedProblem != nil {
+		fmt.Fprintf(w, "Cost per accepted problem: $%.6f\n", *r.CostPerAcceptedProblem)
+	}
 	metric := func(v *float64) string {
 		if v == nil {
 			return "n/a"
@@ -642,6 +928,18 @@ func reportCommand(args []string, w io.Writer) error {
 	}
 	for _, t := range r.Tasks {
 		fmt.Fprintf(w, "  %s  %s  %d  %d  $%.6f  %s  %.0fms  %s\n", t.Task, t.Outcome, t.Attempts, t.Turns, t.Cost, t.LastLeanOutcome, t.WallMS, t.Verdict)
+	}
+	if len(r.SudoRequests) > 0 {
+		fmt.Fprintln(w, "Sudo requests:")
+	}
+	for _, req := range r.SudoRequests {
+		fmt.Fprintf(w, "  %s %s after %dms", req.ID, req.Answer, req.WaitMS)
+		if req.By != "" {
+			fmt.Fprintf(w, " by %q", req.By)
+		} else if req.Answer == "pending" {
+			fmt.Fprintf(w, " for %q", req.Approver)
+		}
+		fmt.Fprintf(w, " (task %s, attempt %d, computer %s, cwd %q): %q\n", req.Task, req.Attempt, req.Computer, req.CWD, req.Command)
 	}
 	return nil
 }

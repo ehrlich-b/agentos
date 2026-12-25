@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 384" role="img" aria-labelledby="title desc">
+  <title id="title">Where an agent's command is answered</title>
+  <desc id="desc">Five stacks built up from physical hardware. A virtual machine and a Firecracker microVM use guest kernels. A container shares the host kernel. gVisor routes syscalls to the Sentry application kernel. AgentOS interprets shell text against a virtual filesystem in a host process.</desc>
+  <style>
+    text { font-family: system-ui, sans-serif; fill: #182942; text-anchor: middle; }
+    .heading { font-size: 19px; font-weight: 700; }
+    .label { font-size: 15px; font-weight: 600; }
+    .detail { font-size: 13px; fill: #42566f; }
+    .layer { fill: #fff; stroke: #bdc9d8; }
+    .answer { fill: #ceefe8; stroke: #349384; }
+    .rule { stroke: #8fa2b9; stroke-width: 1.5; }
+  </style>
+  <rect width="1100" height="384" rx="20" fill="#f1f5fa"/>
+
+  <rect class="answer" x="27" y="17" width="17" height="17" rx="4"/>
+  <text class="detail" x="53" y="30" style="text-anchor:start">Answers the command or its syscalls</text>
+
+  <g transform="translate(25)">
+    <text class="heading" x="97" y="64">VM</text>
+    <path class="rule" d="M97 94V337"/>
+    <rect class="layer" x="0" y="79" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="107">Guest shell + binaries</text>
+    <rect class="answer" x="0" y="143" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="171">Guest OS kernel</text>
+    <rect class="layer" x="0" y="207" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="235">Virtual hardware</text>
+    <rect class="layer" x="0" y="271" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="299">Host / hypervisor</text>
+  </g>
+
+  <g transform="translate(239)">
+    <text class="heading" x="97" y="64">Container</text>
+    <path class="rule" d="M97 219V337"/>
+    <rect class="layer" x="0" y="207" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="235">Shell + Linux binaries</text>
+    <rect class="answer" x="0" y="271" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="290">Host Linux kernel</text>
+    <text class="detail" x="97" y="307">Namespaces + cgroups</text>
+  </g>
+
+  <g transform="translate(453)">
+    <text class="heading" x="97" y="64">Firecracker microVM</text>
+    <path class="rule" d="M97 94V337"/>
+    <rect class="layer" x="0" y="79" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="107">Guest shell + binaries</text>
+    <rect class="answer" x="0" y="143" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="171">Guest Linux kernel</text>
+    <rect class="layer" x="0" y="207" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="235">Firecracker VMM</text>
+    <rect class="layer" x="0" y="271" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="299">Host Linux + KVM</text>
+  </g>
+
+  <g transform="translate(667)">
+    <text class="heading" x="97" y="64">gVisor</text>
+    <path class="rule" d="M97 155V337"/>
+    <rect class="layer" x="0" y="143" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="171">Shell + Linux binaries</text>
+    <rect class="answer" x="0" y="207" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="226">Sentry</text>
+    <text class="detail" x="97" y="243">Userspace kernel in Go</text>
+    <rect class="layer" x="0" y="271" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="299">Host Linux kernel</text>
+  </g>
+
+  <g transform="translate(881)">
+    <text class="heading" x="97" y="64">Simulacrum</text>
+    <path class="rule" d="M97 155V337"/>
+    <rect class="layer" x="0" y="143" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="171">Agent tool call (text)</text>
+    <rect class="answer" x="0" y="207" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="226">Go shell interpreter</text>
+    <text class="detail" x="97" y="243">Shared image + overlay</text>
+    <rect class="layer" x="0" y="271" width="194" height="46" rx="8"/>
+    <text class="label" x="97" y="299">Host OS kernel</text>
+  </g>
+
+  <rect x="25" y="337" width="1050" height="31" rx="8" fill="#dae4f0"/>
+  <text class="label" x="550" y="358">Physical hardware</text>
+</svg>

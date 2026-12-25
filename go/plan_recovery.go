@@ -14,6 +14,7 @@ import (
 var errPlanHandshakeExhausted = errors.New("WebSocket handshake retries exhausted across the run")
 
 type planHandshakeError struct {
+	failure *httpErrorFields
 	*planHTTPError
 	headers    http.Header
 	body       string
@@ -49,7 +50,7 @@ func (g *planRecovery) reject(ctx context.Context, e *planHandshakeError) {
 	g.rejections[strconv.Itoa(e.status)]++
 	g.mu.Unlock()
 	lane, _ := ctx.Value(laneContextKey{}).(int)
-	g.event(map[string]any{"event": "plan_websocket_handshake_rejected", "lane": lane, "status": e.status, "headers": e.headers, "body": e.body})
+	g.event(map[string]any{"event": "plan_websocket_handshake_rejected", "lane": lane, "status": e.status, "headers": e.headers})
 }
 func (g *planRecovery) begin(ctx context.Context) {
 	if g == nil {

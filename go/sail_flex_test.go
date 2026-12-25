@@ -323,7 +323,7 @@ func TestFlexPollTransientFailuresStayOnSameResponse(t *testing.T) {
 					return base.RoundTrip(r)
 				})
 			}
-			ctx := context.WithValue(context.Background(), httpAttemptContextKey{}, httpAttemptObserver(func(start bool, _ string, _ int, _ time.Time, status int, _ string, _, _ int64) error {
+			ctx := context.WithValue(context.Background(), httpAttemptContextKey{}, httpAttemptObserver(func(start bool, _ string, _ int, _ time.Time, status int, _ string, _, _ int64, _ *httpErrorFields) error {
 				if !start {
 					statuses = append(statuses, status)
 				}

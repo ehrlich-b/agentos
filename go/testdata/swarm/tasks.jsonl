@@ -1,0 +1,2 @@
+{"id":"read-welcome","prompt":"Read /work/demo/welcome.txt and submit its greeting as a JSON object.","schema":{"type":"object","required":["greeting"],"properties":{"greeting":{"type":"string"}},"additionalProperties":false}}
+{"id":"record-welcome","prompt":"Check the welcome file at /work/demo/welcome.txt and record its greeting.","schema":{"type":"object","required":["greeting"],"properties":{"greeting":{"type":"string"}},"additionalProperties":false}}

@@ -24,6 +24,8 @@ import (
 const planWSMax = 64 << 20
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+var errPlanWSAuthClose = errors.New("Responses WebSocket closed for authentication")
+
 type planSocket struct {
 	mu                    sync.Mutex
 	conn                  net.Conn
@@ -163,7 +165,7 @@ func (s *planSocket) dial(ctx context.Context, endpoint, token string, dial func
 				}
 			}
 		}
-		return fail(resp.StatusCode, &planHandshakeError{planHTTPError: &planHTTPError{resp.StatusCode, "WebSocket handshake rejected"}, headers: headers, body: raw, retryAfter: planRetryAfter(resp.Header.Get("Retry-After"), time.Now()), credit: credit})
+		return fail(resp.StatusCode, &planHandshakeError{failure: modelHTTPError(resp.StatusCode, resp.Header, data), planHTTPError: &planHTTPError{resp.StatusCode, "WebSocket handshake rejected"}, headers: headers, body: raw, retryAfter: planRetryAfter(resp.Header.Get("Retry-After"), time.Now()), credit: credit})
 	}
 	sum := sha1.Sum([]byte(key + wsGUID))
 	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") || !headerToken(resp.Header.Get("Connection"), "upgrade") || resp.Header.Get("Sec-Websocket-Accept") != base64.StdEncoding.EncodeToString(sum[:]) {
@@ -230,7 +232,7 @@ func (r planWSProgressReader) Read(p []byte) (int, error) {
 	}
 	return n, e
 }
-func (s *planSocket) readMessage(onRead func()) ([]byte, error) {
+func (s *planSocket) readMessage(onRead func(), limit int64) ([]byte, error) {
 	var msg []byte
 	fragmented := false
 	for {
@@ -269,6 +271,12 @@ func (s *planSocket) readMessage(onRead func()) ([]byte, error) {
 		if size > planWSMax || size+uint64(len(msg)) > planWSMax || (op >= 8 && (!fin || size > 125)) {
 			return nil, errors.New("invalid WebSocket size")
 		}
+		if op == 1 || op == 0 {
+			remaining := limit - int64(len(msg))
+			if remaining < 0 || size > uint64(remaining) {
+				return nil, errModelResponseTooLarge
+			}
+		}
 		p := make([]byte, int(size))
 		n, e := io.ReadFull(planWSProgressReader{r: s.reader, onRead: onRead}, p)
 		s.received += int64(n)
@@ -277,7 +285,10 @@ func (s *planSocket) readMessage(onRead func()) ([]byte, error) {
 		}
 		switch op {
 		case 8:
-			_ = s.writeFrame(8, p)
+			_ = s.writeFrame(8, p[:min(len(p), 2)])
+			if planWSAuthClose(p) {
+				return nil, errPlanWSAuthClose
+			}
 			return nil, io.EOF
 		case 9:
 			if e = s.writeFrame(10, p); e != nil {
@@ -291,7 +302,7 @@ func (s *planSocket) readMessage(onRead func()) ([]byte, error) {
 				return nil, errors.New("unexpected text frame")
 			}
 			fragmented = !fin
-			msg = append(msg, p...)
+			msg = p
 		case 0:
 			if !fragmented {
 				return nil, errors.New("unexpected continuation")
@@ -312,11 +323,41 @@ func (s *planSocket) readMessage(onRead func()) ([]byte, error) {
 	}
 }
 
+func planWSAuthClose(p []byte) bool {
+	if len(p) < 2 {
+		return false
+	}
+	if binary.BigEndian.Uint16(p[:2]) == 4401 {
+		return true
+	}
+	words := strings.FieldsFunc(strings.ToLower(string(p[2:])), func(r rune) bool {
+		return r < 'a' || r > 'z'
+	})
+	for _, word := range words {
+		switch word {
+		case "auth", "authentication", "authorization", "unauthenticated", "unauthorized", "credentials":
+			return true
+		}
+	}
+	reason := " " + strings.Join(words, " ") + " "
+	for _, phrase := range []string{"access token", "token expired", "expired token", "invalid token", "token invalid", "invalid api key"} {
+		if strings.Contains(reason, " "+phrase+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+const planWSSSEPrefix = "data: "
+const planWSSSESuffix = "\n\n"
+
 type planWSReader struct {
-	s        *planSocket
-	onRead   func()
-	buf      []byte
-	terminal bool
+	s         *planSocket
+	onRead    func()
+	buf       net.Buffers
+	remaining int64
+	terminal  bool
+	authClose bool
 }
 
 func (r *planWSReader) Read(p []byte) (int, error) {
@@ -324,8 +365,11 @@ func (r *planWSReader) Read(p []byte) (int, error) {
 		if r.terminal {
 			return 0, io.EOF
 		}
-		msg, e := r.s.readMessage(r.onRead)
+		// Account for the synthetic SSE framing before reading a message payload.
+		const framingBytes = int64(len(planWSSSEPrefix) + len(planWSSSESuffix))
+		msg, e := r.s.readMessage(r.onRead, r.remaining-framingBytes)
 		if e != nil {
+			r.authClose = errors.Is(e, errPlanWSAuthClose)
 			return 0, e
 		}
 		var ev struct {
@@ -335,10 +379,10 @@ func (r *planWSReader) Read(p []byte) (int, error) {
 			return 0, errors.New("invalid WebSocket event")
 		}
 		r.terminal = ev.Type == "response.completed" || ev.Type == "response.incomplete" || ev.Type == "response.failed" || ev.Type == "error"
-		r.buf = append(append([]byte("data: "), msg...), '\n', '\n')
+		r.remaining -= int64(len(msg)) + framingBytes
+		r.buf = net.Buffers{[]byte(planWSSSEPrefix), msg, []byte(planWSSSESuffix)}
 	}
-	n := copy(p, r.buf)
-	r.buf = r.buf[n:]
+	n, _ := r.buf.Read(p)
 	return n, nil
 }
 func planPrefixEqual(a, b []json.RawMessage) bool {
@@ -381,14 +425,9 @@ func (c *planResponseClient) requestWebSocket(ctx context.Context, model, effort
 	if key == "" {
 		defer s.close()
 	}
-	token, e := c.auth.accessToken(ctx, false, "")
-	if e != nil {
-		return out, false, &planAuthError{e}
-	}
-	if s.conn != nil && s.token != token {
-		s.close()
-	}
 	refreshed, fallback := false, false
+	handshakes := 0
+	var refreshFrom string
 	retries, retryLimit := 0, 4
 	if c.backendRetries > 0 {
 		retryLimit = c.backendRetries - 1
@@ -408,6 +447,12 @@ func (c *planResponseClient) requestWebSocket(ctx context.Context, model, effort
 		}
 		reused := s.conn != nil
 		if !reused {
+			// An upgraded connection keeps its handshake credentials until it closes.
+			token, e := c.auth.accessToken(ctx, refreshFrom != "", refreshFrom)
+			if e != nil {
+				return out, dropped, &planAuthError{e}
+			}
+			refreshFrom = ""
 			dial := c.dialContext
 			var tlsConfig *tls.Config
 			if c.modelHTTP != nil {
@@ -418,7 +463,36 @@ func (c *planResponseClient) requestWebSocket(ctx context.Context, model, effort
 					tlsConfig = tr.TLSClientConfig
 				}
 			}
+			waited, err := paceHTTPAttempt(ctx)
+			if err != nil {
+				return out, dropped, err
+			}
+			var upgradeObserver httpAttemptObserver
+			if ctx.Value(httpPacerKey{}) != nil {
+				upgradeObserver = httpObserver(ctx, waited)
+			}
+			handshakes++
+			id, started := newRunID(), time.Now()
+			if upgradeObserver != nil {
+				if err := upgradeObserver(true, id, handshakes, started, 0, "nonbillable", 0, 0, nil); err != nil {
+					return out, dropped, err
+				}
+			}
 			status, e := s.dial(ctx, c.endpoint, token, dial, tlsConfig, c.headers)
+			if upgradeObserver != nil {
+				outcome := "ok"
+				if e != nil {
+					outcome = "handshake_error"
+				}
+				var failure *httpErrorFields
+				if handshake, ok := e.(*planHandshakeError); ok {
+					failure = handshake.failure
+				}
+				if err := upgradeObserver(false, id, handshakes, started, status, outcome, 0, 0, failure); err != nil {
+					s.close()
+					return out, dropped, err
+				}
+			}
 			if e != nil {
 				var handshake *planHandshakeError
 				if errors.As(e, &handshake) {
@@ -453,10 +527,7 @@ func (c *planResponseClient) requestWebSocket(ctx context.Context, model, effort
 					}
 				}
 				if status == 401 && !refreshed {
-					token, e = c.auth.accessToken(ctx, true, token)
-					if e != nil {
-						return out, dropped, &planAuthError{e}
-					}
+					refreshFrom = token
 					refreshed = true
 					continue
 				}
@@ -498,10 +569,10 @@ func (c *planResponseClient) requestWebSocket(ctx context.Context, model, effort
 			stop()
 			return out, dropped, e
 		}
-		observer, _ := ctx.Value(httpAttemptContextKey{}).(httpAttemptObserver)
+		observer := httpObserver(ctx, 0)
 		id, started := newRunID(), time.Now()
 		if observer != nil {
-			if e = observer(true, id, 1, started, 0, "", 0, 0); e != nil {
+			if e = observer(true, id, 1, started, 0, "", 0, 0, nil); e != nil {
 				stop()
 				s.close()
 				return out, dropped, e
@@ -510,8 +581,15 @@ func (c *planResponseClient) requestWebSocket(ctx context.Context, model, effort
 		beforeSent, beforeReceived := s.sent, s.received
 		e = s.writeFrame(1, raw)
 		var result planResponse
+		budget := resolveModelResponseBudget(modelResponseBudget(ctx))
+		reader := planWSReader{s: s, onRead: onRead, remaining: budget}
 		if e == nil {
-			result, e = parsePlanSSE(&planWSReader{s: s, onRead: onRead}, onToken)
+			result, e = parsePlanSSEWithBudget(&reader, onToken, budget)
+			if reader.authClose {
+				// The SSE parser reports WebSocket read errors as incomplete streams.
+				result.diagnostics[len(result.diagnostics)-1].TerminalEvent = "websocket_auth_close"
+				e = &planAuthError{errPlanWSAuthClose}
+			}
 		} else {
 			e = errIncompleteSSE
 		}
@@ -528,7 +606,10 @@ func (c *planResponseClient) requestWebSocket(ctx context.Context, model, effort
 			if e != nil {
 				outcome = "stream"
 			}
-			if oe := observer(false, id, 1, started, 200, outcome, result.bytesSent, result.bytesReceived); oe != nil {
+			if errors.Is(e, errModelResponseTooLarge) {
+				outcome = modelResponseTooLarge
+			}
+			if oe := observer(false, id, 1, started, 200, outcome, result.bytesSent, result.bytesReceived, nil); oe != nil {
 				s.close()
 				return result, dropped, oe
 			}
@@ -542,7 +623,12 @@ func (c *planResponseClient) requestWebSocket(ctx context.Context, model, effort
 		planDebugEvents(result.eventTypes, result.diagnostics)
 		var se *planStreamError
 		retry := false
-		if previous && errors.As(e, &se) && se.code == "previous_response_not_found" && !fallback {
+		if reader.authClose && !refreshed {
+			refreshFrom = s.token
+			refreshed = true
+			s.close()
+			retry = true
+		} else if previous && errors.As(e, &se) && se.code == "previous_response_not_found" && !fallback {
 			fallback = true
 			s.responseID = ""
 			s.prefix = nil
@@ -566,7 +652,7 @@ func (c *planResponseClient) requestWebSocket(ctx context.Context, model, effort
 		}
 		if hadPrior {
 			result.previousUsed = result.previousUsed || prior.previousUsed
-			result.connectionReused = prior.connectionReused
+			result.connectionReused = prior.connectionReused && result.connectionReused
 			result.bytesSent += prior.bytesSent
 			result.bytesReceived += prior.bytesReceived
 			result.connectionIDs = append(prior.connectionIDs, result.connectionIDs...)

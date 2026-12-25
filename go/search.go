@@ -6,179 +6,366 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 const scanFileCap = 4096
 const scanByteCap = 64 << 20
 
-var scanSlots = make(chan struct{}, 2)
+const scanWait = time.Second
 
-func acquireScan(ctx context.Context) bool {
+var scanSlots = make(chan struct{}, 4)
+
+type scanSlot struct{ sync.Mutex }
+type scanSlotKey struct{}
+
+func acquireScan(ctx context.Context) func() {
 	if ctx.Err() != nil {
-		return false
+		return nil
+	}
+	// A paused find can lend its reserved slot to one scan at a time. Other
+	// scans in a child pipeline still need their own slot.
+	if slot, ok := ctx.Value(scanSlotKey{}).(*scanSlot); ok && slot.TryLock() {
+		return slot.Unlock
 	}
 	select {
 	case scanSlots <- struct{}{}:
-		return true
+		return func() { <-scanSlots }
 	default:
-		return false
+	}
+	timer := time.NewTimer(scanWait)
+	defer timer.Stop()
+	select {
+	case scanSlots <- struct{}{}:
+		return func() { <-scanSlots }
+	case <-ctx.Done():
+		return nil
+	case <-timer.C:
+		return nil
 	}
 }
 
-func (s *Shell) grepCommand(ctx context.Context, name string, args []string, in io.Reader, out, errout io.Writer, dir string) int {
-	if !acquireScan(ctx) {
-		fmt.Fprintln(errout, name+": search busy or cancelled; narrow your search")
-		return 2
+const trigramHashBits = 14
+
+type trigramSet [1 << (trigramHashBits - 6)]uint64
+
+type searchDocument struct {
+	path  string
+	grams trigramSet
+}
+
+// The fixed-size, per-file signatures bound index memory independently of the
+// image's byte size. Hash collisions can only add candidates.
+type searchIndex []searchDocument
+
+func trigram(s string, i int) uint16 {
+	value := uint32(s[i])<<16 | uint32(s[i+1])<<8 | uint32(s[i+2])
+	return uint16(value * 0x9e3779b1 >> (32 - trigramHashBits))
+}
+
+func (set *trigramSet) add(gram uint16) {
+	set[gram/64] |= 1 << (gram % 64)
+}
+
+func (set *trigramSet) contains(gram uint16) bool {
+	return set[gram/64]&(1<<(gram%64)) != 0
+}
+
+func buildSearchIndex(files map[string]string) searchIndex {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
 	}
-	defer func() { <-scanSlots }()
-	var flags, pattern string
-	var paths, include, exclude []string
+	// Compare path components to match Walk's traversal order.
+	slices.SortFunc(paths, func(a, b string) int {
+		for {
+			aName, aRest, _ := strings.Cut(a, "/")
+			bName, bRest, _ := strings.Cut(b, "/")
+			if aName != bName {
+				return strings.Compare(aName, bName)
+			}
+			if aRest == "" || bRest == "" {
+				return strings.Compare(aRest, bRest)
+			}
+			a, b = aRest, bRest
+		}
+	})
+	idx := make(searchIndex, len(paths))
+	for i, p := range paths {
+		doc := &idx[i]
+		doc.path = p
+		data := files[p]
+		for j := 0; j+2 < len(data); j++ {
+			doc.grams.add(trigram(data, j))
+		}
+	}
+	return idx
+}
+
+func (idx searchIndex) candidates(pattern string) []string {
+	var seen trigramSet
+	var query []uint16
+	for i := 0; i+2 < len(pattern); i++ {
+		gram := trigram(pattern, i)
+		if !seen.contains(gram) {
+			seen.add(gram)
+			query = append(query, gram)
+		}
+	}
+	var paths []string
+files:
+	for i := range idx {
+		doc := &idx[i]
+		for _, gram := range query {
+			if !doc.grams.contains(gram) {
+				continue files
+			}
+		}
+		paths = append(paths, doc.path)
+	}
+	return paths
+}
+
+func (s *Shell) rgCommand(ctx context.Context, args []string, in io.Reader, out, errout io.Writer, dir string) int {
+	const name = "rg"
+	definition := searchCommandDefinitions[name]
+	opts, operands, err := definition.parse(args, s.commandOptions[name])
+	if err != nil {
+		return definition.argumentError(errout, err)
+	}
+	var flags, outputMode, filename string
+	var patterns []string
+	type filter struct {
+		glob    string
+		include bool
+	}
+	var filters []filter
+	hasInclude, fold := false, false
+	filesOnly, hidden, quietErrors := false, false, false
 	max := -1
-	recursive := name == "rg"
-	literal := name == "fgrep"
-	seenPattern := false
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			args = args[i+1:]
-			for _, v := range args {
-				if !seenPattern {
-					pattern = v
-					seenPattern = true
-				} else {
-					paths = append(paths, v)
-				}
+	for _, opt := range opts {
+		switch opt.name {
+		case "e":
+			patterns = append(patterns, opt.value)
+		case "g", "--include", "--exclude":
+			include := opt.name != "--exclude"
+			glob := opt.value
+			if opt.name == "g" && strings.HasPrefix(glob, "!") {
+				include, glob = false, glob[1:]
 			}
-			break
-		}
-		if strings.HasPrefix(a, "--include=") {
-			include = append(include, strings.TrimPrefix(a, "--include="))
-			continue
-		}
-		if strings.HasPrefix(a, "--exclude=") {
-			exclude = append(exclude, strings.TrimPrefix(a, "--exclude="))
-			continue
-		}
-		if a == "-e" || a == "-g" || a == "-m" {
-			if i+1 >= len(args) {
-				fmt.Fprintln(errout, name+": missing option argument")
-				return 2
+			glob = strings.ReplaceAll(glob, "[!", "[^")
+			if _, err := path.Match(glob, ""); err != nil || glob == "" || strings.ContainsAny(glob, "{}") || strings.Contains(glob, "**") || strings.HasSuffix(glob, "/") {
+				return commandError(errout, definition.file, unsupportedf("glob %q", opt.value), 2)
 			}
-			i++
-			switch a {
-			case "-e":
-				pattern = args[i]
-				seenPattern = true
-			case "-g":
-				include = append(include, args[i])
-			case "-m":
-				max, _ = strconv.Atoi(args[i])
+			filters = append(filters, filter{glob, include})
+			hasInclude = hasInclude || include
+		case "m":
+			max, _ = strconv.Atoi(opt.value)
+		case "--files":
+			filesOnly = true
+		case "--hidden":
+			hidden = true
+		case "--no-messages":
+			quietErrors = true
+		case "E", "r", "--no-heading":
+			// rg already uses extended regular expressions, searches
+			// recursively, and prints results without headings.
+		case "i", "s":
+			fold = opt.name == "i"
+		case "h", "H":
+			filename = opt.name
+		case "l", "L", "c":
+			if outputMode != "" && outputMode != opt.name {
+				return commandError(errout, name, unsupportedf("combination of -%s and -%s", outputMode, opt.name), 2)
 			}
-			continue
-		}
-		if strings.HasPrefix(a, "-") && a != "-" {
-			flags += strings.TrimPrefix(a, "-")
-			continue
-		}
-		if !seenPattern {
-			pattern = a
-			seenPattern = true
-		} else {
-			paths = append(paths, a)
+			outputMode = opt.name
+			flags += opt.name
+		default:
+			flags += opt.name
 		}
 	}
-	if !seenPattern {
-		fmt.Fprintln(errout, name+": missing pattern")
-		return 2
+
+	paths := operands["paths"]
+	if refused := checkShellPaths(dir, paths); refused != nil {
+		return commandError(errout, name, refused, refused.status)
 	}
-	recursive = recursive || strings.ContainsAny(flags, "rR")
-	literal = literal || strings.Contains(flags, "F")
-	expr := pattern
-	if literal {
-		expr = regexp.QuoteMeta(expr)
-	} else if name == "grep" && !strings.Contains(flags, "E") {
-		expr = breToRE2(expr)
-	}
-	if strings.Contains(flags, "w") {
-		expr = `\b(?:` + expr + `)\b`
-	}
-	if strings.Contains(flags, "i") {
-		expr = "(?i)" + expr
-	}
-	re, e := regexp.Compile(expr)
-	if e != nil {
-		fmt.Fprintf(errout, "%s: %v\n", name, e)
-		return 2
+	literal := strings.Contains(flags, "F")
+	word := strings.Contains(flags, "w")
+	invert := strings.Contains(flags, "v")
+	var re *regexp.Regexp
+	var pattern string
+	if !filesOnly {
+		if len(patterns) == 0 {
+			patterns = operands["pattern"]
+		}
+		pattern = patterns[0]
+		var expressions []string
+		for _, pattern := range patterns {
+			if literal {
+				pattern = regexp.QuoteMeta(pattern)
+			}
+			expressions = append(expressions, "(?:"+pattern+")")
+		}
+		expr := strings.Join(expressions, "|")
+		if word {
+			expr = `\b(?:` + expr + `)\b`
+		}
+		if fold {
+			expr = "(?i)" + expr
+		}
+		var err error
+		re, err = regexp.Compile(expr)
+		if err != nil {
+			return commandError(errout, definition.file, fmt.Errorf("invalid pattern: %w", err), 2)
+		}
+		if max == 0 {
+			return 1
+		}
 	}
 	if len(paths) == 0 {
-		if name == "rg" {
-			paths = []string{"."}
-		} else {
-			paths = []string{"-"}
-		}
+		paths = []string{"."}
 	}
-	type item struct{ display, data string }
-	var files []item
-	fileCount, byteCount := 0, 0
-	visited := 0
-	budgetHit := false
-	addFile := func(display, data string) {
-		fileCount++
-		byteCount += len(data)
-		if fileCount > scanFileCap || byteCount > scanByteCap {
-			budgetHit = true
-			return
-		}
-		files = append(files, item{display, data})
-	}
-	allowed := func(p string) bool {
-		for _, g := range exclude {
-			if ok, _ := path.Match(g, path.Base(p)); ok {
-				return false
-			}
-		}
-		if len(include) == 0 {
-			return true
-		}
-		for _, g := range include {
-			if ok, _ := path.Match(g, path.Base(p)); ok {
-				return true
-			}
-			if ok, _ := path.Match(g, p); ok {
-				return true
-			}
-		}
-		return false
-	}
-	status := 0
-	for _, a := range paths {
-		if a == "-" {
-			b, e := io.ReadAll(io.LimitReader(in, 64<<20))
-			if e != nil {
+	// Read pipeline input before taking a slot. Its producer may itself be
+	// waiting to run a multi-file search.
+	var stdin string
+	multiple := len(paths) > 1
+	var hasDirectory bool
+	for _, arg := range paths {
+		if arg == "-" && !filesOnly {
+			b, err := io.ReadAll(io.LimitReader(in, scanByteCap+1))
+			if err != nil {
 				return 2
 			}
-			addFile("", string(b))
+			if len(b) > scanByteCap {
+				return commandError(errout, name, unsupportedf("input beyond the scan limit"), 2)
+			}
+			stdin = string(b)
+			break
+		}
+	}
+	for _, arg := range paths {
+		if arg == "-" && !filesOnly {
+			continue
+		}
+		root := resolve(dir, arg)
+		if _, isFile := s.fs.Read(root); !isFile && s.fs.IsDir(root) {
+			hasDirectory = true
+			break
+		}
+	}
+	if multiple || hasDirectory {
+		release := acquireScan(ctx)
+		if release == nil {
+			fmt.Fprintln(errout, name+": search busy or cancelled; narrow your search")
+			return 2
+		}
+		defer release()
+	}
+	// RE2 treats invalid UTF-8 bytes as U+FFFD. The byte index cannot filter
+	// that rune or case-folded and inverted matches without missing results.
+	byteLiteral := !filesOnly && len(patterns) == 1 && literal && !fold && !strings.ContainsRune(pattern, '\uFFFD')
+	idx := s.fs.w.search
+	fullLiteral := hasDirectory && idx != nil && byteLiteral && !invert
+	indexed := fullLiteral && len(pattern) >= 3
+	var candidatePaths []string
+	var candidates map[string]bool
+	// Count and -L report on nonmatching files. grep also needs the full file
+	// count for its automatic filename prefixes.
+	candidatesOnly := indexed && name == "rg" && !strings.ContainsAny(flags, "Lc") && !s.fs.hasOverlay()
+	if indexed {
+		candidatePaths = idx.candidates(pattern)
+		if !candidatesOnly {
+			candidates = make(map[string]bool, len(candidatePaths))
+			for _, p := range candidatePaths {
+				candidates[p] = true
+			}
+		}
+	}
+	type item struct {
+		display, data string
+		skip          bool
+	}
+	var files []item
+	fileCap, byteCap := scanFileCap, int64(scanByteCap)
+	if fullLiteral {
+		fileCap = len(s.fs.w.files) + overlayEntryCap
+		byteCap += s.fs.w.bytes + overlayCap
+	}
+	var byteCount int64
+	visited := 0
+	budgetHit := false
+	addFile := func(display, data string, skip bool) bool {
+		if !skip {
+			byteCount += int64(len(data))
+		}
+		if len(files) >= fileCap || byteCount > byteCap {
+			budgetHit = true
+			return false
+		}
+		files = append(files, item{display, data, skip})
+		return true
+	}
+	allowed := func(file string) bool {
+		included := !hasInclude
+		for _, f := range filters {
+			if matchesSearchGlob(f.glob, file, dir) {
+				if !f.include {
+					return false
+				}
+				included = true
+			}
+		}
+		return included
+	}
+
+	status := 0
+	for _, a := range paths {
+		if ctx.Err() != nil {
+			return 2
+		}
+		if budgetHit {
+			break
+		}
+		if a == "-" && !filesOnly {
+			addFile("", stdin, false)
+			stdin = ""
 			continue
 		}
 		root := resolve(dir, a)
 		if data, ok := s.fs.Read(root); ok {
-			if allowed(a) {
-				addFile(a, data)
+			if allowed(root) {
+				if filesOnly {
+					data = ""
+				}
+				addFile(a, data, false)
 			}
 			continue
 		}
 		if !s.fs.IsDir(root) {
-			if !strings.Contains(flags, "s") {
-				fmt.Fprintf(errout, "%s: %s: No such file\n", name, a)
+			if !quietErrors {
+				fmt.Fprintf(errout, "%s: %s: No such file or directory\n", name, a)
 			}
 			status = 2
 			continue
 		}
-		if !recursive {
-			fmt.Fprintf(errout, "%s: %s: Is a directory\n", name, a)
-			status = 2
+		prefix := strings.TrimSuffix(root, "/") + "/"
+		addPath := func(p, data string, skip bool) bool {
+			display := path.Join(a, strings.TrimPrefix(p, prefix))
+			return !allowed(p) || addFile(display, data, skip)
+		}
+		if candidatesOnly {
+			for _, p := range candidatePaths {
+				if ctx.Err() != nil {
+					return 2
+				}
+				if strings.HasPrefix(p, prefix) && s.fs.w.visibleBelow(p, root) && !addPath(p, s.fs.w.files[p], false) {
+					break
+				}
+			}
 			continue
 		}
 		_ = s.fs.Walk(root, -1, func(p string, isDir bool, _ int) bool {
@@ -186,52 +373,63 @@ func (s *Shell) grepCommand(ctx context.Context, name string, args []string, in 
 				return false
 			}
 			visited++
-			if visited > scanFileCap {
+			if !fullLiteral && visited > scanFileCap {
 				budgetHit = true
 				return false
 			}
-			if !isDir {
-				rel := strings.TrimPrefix(strings.TrimPrefix(p, root), "/")
-				display := path.Join(a, rel)
-				if a == "." {
-					display = rel
-				}
-				if allowed(display) {
-					data, _ := s.fs.Read(p)
-					addFile(display, data)
-					if budgetHit {
-						return false
-					}
-				}
+			if isDir {
+				return true
 			}
-			return true
+			if filesOnly {
+				rel := strings.TrimPrefix(p, prefix)
+				if !hidden && (strings.HasPrefix(rel, ".") || strings.Contains(rel, "/.")) {
+					return true
+				}
+				return addPath(p, "", false)
+			}
+			data, check := s.fs.searchFile(p, !indexed || candidates[p])
+			return addPath(p, data, !check)
 		})
 	}
 	if budgetHit {
 		fmt.Fprintln(errout, name+": scan limit exceeded; results are incomplete; narrow your search")
 	}
-	matched := false
-	scanned := 0
-	for _, f := range files {
-		count := 0
-		lines := strings.Split(strings.TrimSuffix(f.data, "\n"), "\n")
-		if f.data == "" {
-			lines = nil
+	if ctx.Err() != nil {
+		return 2
+	}
+	if filesOnly {
+		for _, f := range files {
+			fmt.Fprintln(out, f.display)
 		}
-		for i, line := range lines {
-			scanned += len(line)
-			if scanned > 64<<20 {
-				fmt.Fprintln(errout, name+": scan limit exceeded")
-				return 2
-			}
+		if budgetHit || status != 0 {
+			return 2
+		}
+		if len(files) == 0 {
+			return 1
+		}
+		return 0
+	}
+	matchLine := re.MatchString
+	if byteLiteral && !word {
+		matchLine = func(line string) bool { return strings.Contains(line, pattern) }
+	}
+	matched := false
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return 2
+		}
+		count := 0
+		remaining := f.data
+		if f.skip || byteLiteral && !invert && !strings.Contains(remaining, pattern) {
+			remaining = ""
+		}
+		for i := 1; remaining != ""; i++ {
 			if ctx.Err() != nil {
 				return 2
 			}
-			found := re.MatchString(line)
-			if strings.Contains(flags, "v") {
-				found = !found
-			}
-			if !found {
+			var line string
+			line, remaining, _ = strings.Cut(remaining, "\n")
+			if matchLine(line) == invert {
 				continue
 			}
 			matched = true
@@ -243,23 +441,25 @@ func (s *Shell) grepCommand(ctx context.Context, name string, args []string, in 
 				return 0
 			}
 			if strings.ContainsAny(flags, "lLc") {
-				if max >= 0 && count >= max {
+				if !strings.Contains(flags, "c") || max >= 0 && count >= max {
 					break
 				}
 				continue
 			}
 			prefix := ""
-			if name == "rg" || strings.Contains(flags, "H") || len(files) > 1 {
-				if !strings.Contains(flags, "h") && f.display != "" {
-					prefix = f.display + ":"
-				}
+			if filename != "h" && f.display != "" {
+				prefix = f.display + ":"
 			}
-			if name == "rg" || strings.Contains(flags, "n") {
-				prefix += strconv.Itoa(i+1) + ":"
+			if f.display != "" || strings.Contains(flags, "n") {
+				prefix += strconv.Itoa(i) + ":"
 			}
-			if strings.Contains(flags, "o") && !strings.Contains(flags, "v") {
-				for _, part := range re.FindAllString(line, -1) {
-					fmt.Fprintln(out, prefix+part)
+			if strings.Contains(flags, "o") {
+				if !invert {
+					for _, part := range re.FindAllString(line, -1) {
+						if part != "" {
+							fmt.Fprintln(out, prefix+part)
+						}
+					}
 				}
 			} else {
 				fmt.Fprintln(out, prefix+line)
@@ -276,7 +476,7 @@ func (s *Shell) grepCommand(ctx context.Context, name string, args []string, in 
 			matched = true
 		}
 		if strings.Contains(flags, "c") {
-			if len(files) > 1 || strings.Contains(flags, "H") {
+			if f.display != "" && (filename == "H" || filename != "h" && len(files) > 1) {
 				fmt.Fprintf(out, "%s:", f.display)
 			}
 			fmt.Fprintln(out, count)
@@ -293,136 +493,43 @@ func (s *Shell) grepCommand(ctx context.Context, name string, args []string, in 
 	}
 	return 0
 }
-func breToRE2(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '\\' && i+1 < len(s) {
-			i++
-			n := s[i]
-			if strings.ContainsRune("()+?|{}", rune(n)) {
-				b.WriteByte(n)
-			} else {
-				b.WriteByte('\\')
-				b.WriteByte(n)
-			}
-		} else {
-			if strings.ContainsRune("()+?|{}", rune(c)) {
-				b.WriteByte('\\')
-			}
-			b.WriteByte(c)
-		}
+
+func matchesSearchGlob(glob, file, dir string) bool {
+	candidate := path.Base(file)
+	switch {
+	case strings.HasPrefix(glob, "/"):
+		candidate = file
+	case strings.ContainsRune(glob, '/'):
+		candidate = relativeSearchPath(file, dir)
+		glob = strings.TrimPrefix(glob, "./")
 	}
-	return b.String()
+	ok, _ := path.Match(strings.ReplaceAll(glob, "[!", "[^"), candidate)
+	return ok
 }
-func (s *Shell) findCommand(ctx context.Context, args []string, out, errout io.Writer, dir string) int {
-	if !acquireScan(ctx) {
-		fmt.Fprintln(errout, "find: search busy or cancelled; narrow your search")
-		return 2
+
+func relativeSearchPath(file, dir string) string {
+	var parents string
+	for dir != "/" {
+		if rel, ok := strings.CutPrefix(file, dir+"/"); ok {
+			return parents + rel
+		}
+		dir = path.Dir(dir)
+		parents += "../"
 	}
-	defer func() { <-scanSlots }()
-	var roots []string
-	i := 0
-	for i < len(args) && !strings.HasPrefix(args[i], "-") {
-		roots = append(roots, args[i])
-		i++
+	return parents + strings.TrimPrefix(file, "/")
+}
+
+// childDisplay preserves the spelling of a command-line traversal root.
+func childDisplay(root, child string) string {
+	if strings.HasSuffix(root, "/") {
+		return root + child
 	}
-	if len(roots) == 0 {
-		roots = []string{"."}
-	}
-	type pred struct{ kind, value string }
-	var ps []pred
-	max := -1
-	min := 0
-	separator := "\n"
-	for i < len(args) {
-		a := args[i]
-		i++
-		if a == "-print" || a == "-print0" {
-			if a == "-print0" {
-				separator = "\x00"
-			}
-			continue
-		}
-		if a != "-name" && a != "-iname" && a != "-path" && a != "-type" && a != "-maxdepth" && a != "-mindepth" {
-			fmt.Fprintf(errout, "find: unsupported predicate %s\n", a)
-			return 1
-		}
-		if i >= len(args) {
-			fmt.Fprintf(errout, "find: %s requires an argument\n", a)
-			return 1
-		}
-		v := args[i]
-		i++
-		if a == "-maxdepth" {
-			max, _ = strconv.Atoi(v)
-		} else if a == "-mindepth" {
-			min, _ = strconv.Atoi(v)
-		} else {
-			ps = append(ps, pred{a, v})
-		}
-	}
-	status := 0
-	visited := 0
-	budgetHit := false
-	for _, root := range roots {
-		r := resolve(dir, root)
-		e := s.fs.Walk(r, max, func(p string, isDir bool, depth int) bool {
-			visited++
-			if ctx.Err() != nil || visited > scanFileCap {
-				budgetHit = true
-				return false
-			}
-			if max >= 0 && depth > max {
-				return true
-			}
-			if depth < min {
-				return true
-			}
-			rel := strings.TrimPrefix(strings.TrimPrefix(p, r), "/")
-			display := root
-			if rel != "" {
-				display = path.Join(root, rel)
-				if root == "." {
-					display = "./" + rel
-				}
-			}
-			for _, p := range ps {
-				switch p.kind {
-				case "-type":
-					if (p.value == "d") != isDir || p.value != "d" && p.value != "f" {
-						return true
-					}
-				case "-name", "-iname", "-path":
-					v := path.Base(display)
-					pattern := p.value
-					if p.kind == "-path" {
-						v = display
-					}
-					if p.kind == "-iname" {
-						v = strings.ToLower(v)
-						pattern = strings.ToLower(pattern)
-					}
-					if ok, _ := path.Match(pattern, v); !ok {
-						return true
-					}
-				}
-			}
-			fmt.Fprint(out, display, separator)
-			return true
-		})
-		if e != nil {
-			fmt.Fprintf(errout, "find: %v\n", e)
-			status = 1
-		}
-		if budgetHit {
-			if ctx.Err() != nil {
-				fmt.Fprintln(errout, "find: search cancelled; results are incomplete")
-			} else {
-				fmt.Fprintf(errout, "find: scan limit exceeded (%d entries); results are incomplete; narrow your search. Run ls %q to choose a subdirectory, then search that subdirectory, or use -maxdepth to limit traversal.\n", scanFileCap, root)
-			}
-			return 2
-		}
-	}
-	return status
+	return root + "/" + child
+}
+
+// GNU find and grep match slashes as ordinary characters in these globs.
+func searchGlobMatch(pattern, name string) bool {
+	pattern = strings.ReplaceAll(strings.ReplaceAll(pattern, "[!", "[^"), "/", "\x00")
+	ok, _ := path.Match(pattern, strings.ReplaceAll(name, "/", "\x00"))
+	return ok
 }

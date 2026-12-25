@@ -300,7 +300,7 @@ func TestPulseGenerateJournal(t *testing.T) {
 	model.vllm = true
 	out := filepath.Join(dir, "out")
 	o := runOptions{tasks: items, image: image, out: out, model: "mock", baseURL: "http://model", modelHTTP: &http.Client{Transport: testTransport{model}}, nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}, lanes: 1, maxTokens: 1024, maxTurns: 1, budget: 1, admitPulse: time.Second, admitPulseTokens: 1}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(out, "journal.jsonl"))

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "name": "local-swarm",
+  "world": {"image": "world.tar.gz", "access": "read_only"},
+  "tasks": {"file": "tasks.jsonl", "profile": "prompt", "attempts": 1},
+  "verifiers": [{"name": "schema", "type": "schema", "schema_source": "task", "when": "inline", "authority": "gate"}],
+  "backends": [
+    {
+      "name": "fake",
+      "provider": "openai-compat",
+      "base_url": "http://127.0.0.1:18480",
+      "model": "mock",
+      "auth": {"type": "key_file", "path": "fake.key"},
+      "billing": "flat",
+      "max_sessions": 2,
+      "max_inflight": 2
+    }
+  ],
+  "pool": {"affinity": "attempt"}
+}

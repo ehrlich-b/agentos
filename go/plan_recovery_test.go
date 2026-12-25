@@ -294,7 +294,7 @@ func TestPlanHandshakeGenerateRecovery(t *testing.T) {
 	tr := &http.Transport{DialContext: endpoint.dial}
 	defer tr.CloseIdleConnections()
 	o := runOptions{provider: "openai-plan", planTransport: "websocket", model: "gpt-6-luna", baseURL: "http://fake.test/v1", tasks: items, image: image, out: filepath.Join(dir, "out"), lanes: 1, maxTokens: 100, maxTurns: 1, budget: 1, modelHTTP: &http.Client{Transport: tr}, nodeHTTP: &http.Client{Transport: testTransport{fakeLean()}}, planWSSleep: func(context.Context, time.Duration) error { return nil }}
-	if err := generateCommand(context.Background(), o); err != nil {
+	if err := runTauCetiGeneration(t, o); err != nil {
 		t.Fatal(err)
 	}
 	if endpoint.handshakes.Load() != 3 {

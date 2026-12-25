@@ -111,6 +111,7 @@ func (r *Runner) fillExpandConfig(ctx context.Context) {
 			cw.mu.Unlock()
 			r.lastExpandExit = r2.exit
 			if r2.exit.fatalExit {
+				r.exit.fatal(r2.exit.err)
 				return r2.exit.err // surface fatal errors immediately
 			}
 			return nil
@@ -223,7 +224,8 @@ func (r *Runner) updateExpandOpts() {
 }
 
 func (r *Runner) expandErr(err error) {
-	if err == nil {
+	// A fatal handler error inside a substitution is returned by Run.
+	if err == nil || r.exit.fatalExit {
 		return
 	}
 	fmt.Fprintln(r.stderr, err)
@@ -717,7 +719,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 				r.stmt(ctx, cm.Y)
 			}
 		case syntax.Pipe, syntax.PipeAll:
-			pr, pw, err := newPipe()
+			pr, pw, err := r.pipelinePipe()
 			if err != nil {
 				r.exit.fatal(err) // not being able to create a pipe is rare but critical
 				return
@@ -1276,6 +1278,24 @@ func (r *Runner) trapCallback(ctx context.Context, callback, name string) {
 	r.lastExit = r.exit
 	r.scriptStmts(ctx, file.Stmts)
 	r.exit, r.lastExit = oldExit, oldLastExit // traps on EXIT or ERR should not modify the result
+}
+
+type inProcessPipeReader struct{ *io.PipeReader }
+
+func (r inProcessPipeReader) SetReadDeadline(deadline time.Time) error {
+	// The runner sets an immediate deadline to interrupt a read on cancellation.
+	if !deadline.IsZero() {
+		return r.CloseWithError(os.ErrDeadlineExceeded)
+	}
+	return nil
+}
+
+func (r *Runner) pipelinePipe() (stdinFile, io.WriteCloser, error) {
+	if !r.inProcessPipes {
+		return newPipe()
+	}
+	read, write := io.Pipe()
+	return &inProcessPipeReader{read}, write, nil
 }
 
 // pipeElemInLoop reports whether a pipeline element keeps the enclosing loop.

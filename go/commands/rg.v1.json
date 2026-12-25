@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "command": "rg",
+  "adapter": "native_search",
+  "positionals": [
+    {
+      "name": "pattern",
+      "type": "value",
+      "required": true,
+      "unless_options": [
+        "pattern",
+        "files"
+      ]
+    },
+    {
+      "name": "paths",
+      "type": "world_path",
+      "repeat": true
+    }
+  ],
+  "options": {
+    "pattern": {"flags": ["-e", "--regexp"], "type": "string"},
+    "line_number": {"flags": ["-n", "--line-number"], "type": "boolean"},
+    "ignore_case": {"flags": ["-i", "--ignore-case"], "type": "boolean"},
+    "fixed_strings": {"flags": ["-F", "--fixed-strings"], "type": "boolean"},
+    "extended_regexp": {"flags": ["-E", "--extended-regexp"], "type": "boolean"},
+    "word_regexp": {"flags": ["-w", "--word-regexp"], "type": "boolean"},
+    "invert_match": {"flags": ["-v", "--invert-match"], "type": "boolean"},
+    "quiet": {"flags": ["-q", "--quiet"], "type": "boolean"},
+    "files_with_matches": {"flags": ["-l", "--files-with-matches"], "type": "boolean"},
+    "files_without_match": {"flags": ["-L", "--files-without-match"], "type": "boolean"},
+    "count": {"flags": ["-c", "--count"], "type": "boolean"},
+    "recursive": {"flags": ["-r", "-R", "--recursive"], "type": "boolean"},
+    "with_filename": {"flags": ["-H", "--with-filename"], "type": "boolean"},
+    "no_filename": {"flags": ["-h", "--no-filename"], "type": "boolean"},
+    "only_matching": {"flags": ["-o", "--only-matching"], "type": "boolean"},
+    "glob": {"flags": ["-g", "--glob"], "type": "glob"},
+    "include": {"flags": ["--include"], "type": "glob"},
+    "exclude": {"flags": ["--exclude"], "type": "glob"},
+    "max_count": {"flags": ["-m", "--max-count"], "type": "nonnegative-integer"},
+    "files": {"flags": ["--files"], "type": "boolean"},
+    "hidden": {"flags": ["--hidden"], "type": "boolean"},
+    "no_heading": {"flags": ["--no-heading"], "type": "boolean"},
+    "no_messages": {"flags": ["--no-messages"], "type": "boolean"},
+    "case_sensitive": {"flags": ["-s"], "type": "boolean"}
+  }
+}

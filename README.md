@@ -1,54 +1,117 @@
 # AgentOS
 
-An experimental agent harness, currently intended for Bryan Ehrlich's own use. It changes often, parts of it are
-unfinished, and there's no support. Pull requests and issues may go unanswered.
+## The simulacrum
 
-## What it is
+A **simulacrum** is an agent runtime that models a reference computer at its command and tool interfaces without running a guest kernel or a hypervisor for the session.
 
-A single Go binary (`go/`) that runs many model-driven agent sessions in one process.
+AgentOS gives agents a Unix-like shell in a Go process. A swarm shares a
+read-only base image, and each writable session keeps its own changes in a
+copy-on-write overlay. Read the [simulacrum contract](docs/SIMULACRUM.md) for
+observable behavior, refusal and verification requirements, and current limits.
 
-- Each session gets an in-memory, copy-on-write "world": a read-only image of a project plus a virtual shell that
-  implements a subset of common Unix commands. Agents never get a host shell.
-- Lean 4 checks go to a separate `agentos node` process. On Linux the node runs Lean inside bubblewrap with resource
-  limits.
-- The model client streams OpenAI-style Chat Completions with tool calls. Providers are DeepSeek (the default) and
-  Sail Research (`--provider sail --sail-tier asap|balanced`).
-- `--provider openai-plan` uses a ChatGPT plan through OpenAI's documented "ChatGPT plan usage" flow for open-source apps
-  (Sign in with ChatGPT), which calls the public Responses API. Sign in with `agentos login openai`. Usage counts against
-  your plan's limits like any other app. This path is new and has had little live testing.
-- Runs write a journal, status and accepted results to disk, enforce a dollar budget, and have admission control for
-  how many model requests are in flight.
+![Five stacks from hardware up. Guest kernels answer syscalls in a VM and a Firecracker microVM, the host kernel does so in a container, the Sentry in gVisor, and a Go shell interpreter answers command text in the simulacrum.](docs/simulacrum-stack.svg)
 
-Today it is used to prove, and to generate, one-hole Lean problems for the
-[Tau Ceti](https://github.com/TauCetiProject/TauCeti) project.
+## Run a swarm locally
 
-## Status
+Run this from the checkout root with the Go toolchain specified in
+[`go.mod`](go/go.mod), `curl`, and Python 3. The [example run spec](go/testdata/swarm/run.json)
+pairs a read-only world with JSONL tasks and a loopback fake model. The fake
+model asks the virtual shell to read a file before submitting each answer.
+`--no-sandbox` is for this trusted fixture only and bypasses the harness's
+process sandbox on platforms where it is available.
 
-- No security review. `go/SECURITY.md` lists the known isolation gaps. `run` refuses to start without the macOS
-  process sandbox unless you pass `--no-sandbox`.
-- Paid model APIs cost real money. Set `--budget-usd`.
-- Command-line flags and file formats change without notice.
+```sh
+(
+  set -eu
+  demo=$(mktemp -d "${TMPDIR:-/tmp}/agentos-swarm.XXXXXX")
+  fixture=go/testdata/swarm
+  port=${AGENTOS_DEMO_PORT:-18480}
+  endpoint="127.0.0.1:$port"
+
+  export GOFLAGS=-mod=vendor GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOWORK=off
+  (cd go && go build -p 2 -o "$demo/agentos" .)
+  cp "$fixture/run.json" "$fixture/tasks.jsonl" "$demo/"
+  printf '%s\n' local-demo > "$demo/fake.key"
+  "$demo/agentos" image --out "$demo/world.tar.gz" --add "demo=$fixture/world"
+
+  "$demo/agentos" fakeapi --listen "$endpoint" --script "$fixture/fakeapi.json" &
+  server=$!
+  trap 'kill "$server" 2>/dev/null || :; wait "$server" 2>/dev/null || :' EXIT
+  curl --noproxy '*' --fail --silent --show-error --max-time 2 \
+    --retry 5 --retry-connrefused --retry-delay 1 "http://$endpoint/stats" >/dev/null
+  kill -0 "$server"
+
+  "$demo/agentos" run "$demo/run.json" --out "$demo/output" --no-sandbox \
+    --set "backends.fake.base_url=http://$endpoint"
+  "$demo/agentos" report "$demo/output"
+  printf 'Run files are in %s\n' "$demo/output"
+
+  python3 - "$demo/output" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+output = Path(sys.argv[1])
+status = json.loads((output / "status.json").read_text())
+if (status["accepted"], status["total"], status["spent"]) != (2, 2, 0):
+    sys.exit("Expected both demo tasks to be accepted at zero model cost.")
+
+answers = [json.loads(line) for line in (output / "answers.jsonl").read_text().splitlines()]
+expected_ids = {"read-welcome", "record-welcome"}
+if (len(answers) != len(expected_ids)
+        or {answer["id"] for answer in answers} != expected_ids
+        or any(answer["verdict"] != "schema_valid" for answer in answers)):
+    sys.exit("Expected one schema-valid answer for each demo task.")
+PY
+)
+```
+
+The block succeeds when both tasks produce schema-valid answers at zero model
+cost. The temporary run directory holds the status, answers, and journal. Set
+`AGENTOS_DEMO_PORT` to an unused loopback port if the default port is occupied.
+The spec's `max_sessions` limits active sessions and `max_inflight` limits
+concurrent model requests. See the [Go run-spec guide](go/README-go.md) for model
+backends, verifiers, and run controls.
 
 ## Build and test
 
-Requires Go 1.26 or newer. Dependencies are vendored, so builds work offline:
+In a local Linux/amd64 sample with Go 1.27.2, the cached vendored build took
+**0.43 s**, vet passed, and the Go suite reported **251 passed, 3 skipped**,
+including a pass for the run-spec parity test.
+
+Run from the checkout root. The test count uses top-level test results.
 
 ```sh
-cd go
-GOFLAGS=-mod=vendor GOTOOLCHAIN=local GOPROXY=off go build -o agentos .
-GOFLAGS=-mod=vendor GOTOOLCHAIN=local GOPROXY=off go test ./...
+(
+  set -e
+  cd go
+  export GOFLAGS=-mod=vendor GOTOOLCHAIN=local GOPROXY=off GOWORK=off
+  go version
+  time -p go build ./...
+  go vet ./...
+  log=$(mktemp)
+  go test -p 2 -count=1 -v ./... >"$log" 2>&1 || { cat "$log"; exit 1; }
+  awk '/^--- PASS:/{p++} /^--- SKIP:/{s++} END{print p+0, "passed,", s+0, "skipped"}' "$log"
+  grep '^--- PASS: TestTauCetiFlagParityGolden ' "$log"
+)
 ```
 
-Some tests skip on hosts that forbid local sockets or nested sandboxes, and the jail tests need Linux. `go test -v` shows
-the reasons. `go/README-go.md` documents the subcommands (`image`, `shell`, `node`, `run`, `generate`, `fakeapi`, `peak`,
-`report`) and the run options.
+## Base image load
 
-## Layout
+The public demo fixture took **0.982 ms** per load and allocated **60.9 KiB**
+of Go heap per load in the sample below. The benchmark builds the demo archive
+outside the timed loop and measures loading and indexing it. Heap allocation
+includes transient buffers. Build and load timings vary with the machine and
+caches.
 
-- `go/`: the harness.
-- Everything else at the top level is an earlier Python prototype of the virtual-computer idea. It's kept for reference
-  and isn't maintained. See `README-prototype.md`.
+```sh
+(
+  set -e
+  cd go
+  export GOFLAGS=-mod=vendor GOTOOLCHAIN=local GOPROXY=off GOWORK=off
+  go test -p 2 -run '^$' -bench '^BenchmarkLoadSwarmWorld$' -benchmem -benchtime=100x .
+)
+```
 
-## License
-
-MIT. See `LICENSE`.
+The [Python prototype](README-prototype.md) records the earlier virtual-computer
+experiment. AgentOS is [MIT licensed](LICENSE).
